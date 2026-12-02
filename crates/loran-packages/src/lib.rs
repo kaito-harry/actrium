@@ -15,7 +15,13 @@ use axum::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Read, Seek, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 use thiserror::Error;
 use url::Url;
 
@@ -31,7 +37,33 @@ pub enum PackageDistributorError {
 pub struct PackageDistributor {
     artifact_endpoint: Url,
     /// Configured artifacts keyed by their lowercase hex SHA-256 digest.
-    artifacts: Arc<HashMap<String, PathBuf>>,
+    artifacts: Arc<HashMap<String, Artifact>>,
+}
+
+#[derive(Debug, Clone)]
+struct Artifact {
+    path: PathBuf,
+    size: u64,
+}
+
+fn copy_and_hash(input: File, size: u64, mut output: impl Write) -> io::Result<Option<String>> {
+    let mut input = input.take(size.saturating_add(1));
+    let mut hash = Sha256::new();
+    let mut remaining = size;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let Some(next) = remaining.checked_sub(read as u64) else {
+            return Ok(None);
+        };
+        remaining = next;
+        hash.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    Ok((remaining == 0).then(|| hex::encode(hash.finalize())))
 }
 
 #[derive(Debug)]
@@ -90,19 +122,23 @@ impl PackageDistributor {
         ));
 
         let mut indexed = HashMap::new();
-        for artifact in artifacts {
-            let invalid =
-                || PackageDistributorError::InvalidArtifact(artifact.display().to_string());
-            if artifact.extension().and_then(|value| value.to_str()) != Some("actr")
-                || !artifact.is_absolute()
+        for path in artifacts {
+            let invalid = || PackageDistributorError::InvalidArtifact(path.display().to_string());
+            if path.extension().and_then(|value| value.to_str()) != Some("actr")
+                || !path.is_absolute()
             {
                 return Err(invalid());
             }
-            let bytes = std::fs::read(&artifact).map_err(|_| invalid())?;
-            if bytes.is_empty() {
+            let file = File::open(&path).map_err(|_| invalid())?;
+            let metadata = file.metadata().map_err(|_| invalid())?;
+            let size = metadata.len();
+            if !metadata.is_file() || size == 0 {
                 return Err(invalid());
             }
-            indexed.insert(hex::encode(Sha256::digest(&bytes)), artifact);
+            let digest = copy_and_hash(file, size, io::sink())
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            indexed.insert(digest, Artifact { path, size });
         }
 
         Ok(Self {
@@ -133,21 +169,39 @@ async fn get_artifact(
     State(state): State<Arc<PackageDistributor>>,
     Query(query): Query<ArtifactQuery>,
 ) -> Result<Response, PackageHttpError> {
-    let path = state
+    let artifact = state
         .artifacts
         .get(&query.sha256)
-        .ok_or(PackageHttpError::NotFound)?;
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|error| PackageHttpError::Unavailable(error.to_string()))?;
-    // The file may have changed since startup; never serve bytes under a
-    // digest they no longer match.
-    let digest = hex::encode(Sha256::digest(&bytes));
-    if digest != query.sha256 {
-        return Err(PackageHttpError::NotFound);
-    }
+        .ok_or(PackageHttpError::NotFound)?
+        .clone();
+    let digest = query.sha256;
+    let expected = digest.clone();
+    let size = artifact.size;
+    let unavailable =
+        |error: &dyn std::error::Error| PackageHttpError::Unavailable(error.to_string());
+    // Verify the exact bytes served without retaining the entire archive in memory.
+    let file = tokio::task::spawn_blocking(move || {
+        let source = File::open(artifact.path)?;
+        if source.metadata()?.len() != size {
+            return Ok(None);
+        }
+        let mut snapshot = tempfile::tempfile()?;
+        if copy_and_hash(source, size, &mut snapshot)?.as_deref() != Some(expected.as_str()) {
+            return Ok(None);
+        }
+        snapshot.rewind()?;
+        Ok::<_, io::Error>(Some(snapshot))
+    })
+    .await
+    .map_err(|error| unavailable(&error))?
+    .map_err(|error| unavailable(&error))?
+    .ok_or(PackageHttpError::NotFound)?;
 
-    let mut response = Response::new(Body::from(bytes));
+    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    let mut response = Response::new(Body::from_stream(stream));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/zip"),
@@ -185,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn serves_artifact_by_digest() {
-        let (_directory, _artifact, distributor, bytes) = fixture();
+        let (_directory, artifact, distributor, bytes) = fixture();
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let hrefs = distributor.artifact_hrefs().collect::<Vec<_>>();
         assert_eq!(hrefs.len(), 1);
@@ -208,6 +262,11 @@ mod tests {
             response.headers()[header::ETAG],
             format!("\"sha256:{sha256}\"").as_str()
         );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            bytes.len().to_string().as_str()
+        );
+        std::fs::write(artifact, b"replaced actor package").unwrap();
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         assert_eq!(body.as_ref(), bytes);
 

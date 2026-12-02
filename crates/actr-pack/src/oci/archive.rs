@@ -53,7 +53,22 @@ pub struct OciArchive {
 impl OciArchive {
     /// Capture input in an engine-owned, seekable file before interpreting it.
     pub fn snapshot(source: impl Read, limits: OciLimits) -> Result<Self, PackError> {
-        let mut file = tempfile::tempfile()?;
+        Self::snapshot_with(source, limits, tempfile::tempfile()?)
+    }
+
+    pub(crate) fn snapshot_in(
+        source: impl Read,
+        limits: OciLimits,
+        directory: &Path,
+    ) -> Result<Self, PackError> {
+        Self::snapshot_with(source, limits, tempfile::tempfile_in(directory)?)
+    }
+
+    fn snapshot_with(
+        source: impl Read,
+        limits: OciLimits,
+        mut file: File,
+    ) -> Result<Self, PackError> {
         let (digest, _) = hash_and_copy(source, &mut file, limits.archive_bytes)?;
         file.rewind()?;
         let mut archive = open_zip(file)?;
@@ -77,6 +92,10 @@ impl OciArchive {
             digest,
             limits,
         })
+    }
+
+    pub(crate) fn archive_digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     /// Unverified signed metadata for the trust provider's key selection.
@@ -462,6 +481,14 @@ mod tests {
     use crate::RegistrationManifest;
 
     fn image_fixture(folder: &Path, diff_id: String) -> ActorPackageManifest {
+        image_with_layer(folder, diff_id, &[0; 1024])
+    }
+
+    fn image_with_layer(
+        folder: &Path,
+        diff_id: String,
+        layer_bytes: &[u8],
+    ) -> ActorPackageManifest {
         const IMAGE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
         const IMAGE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
         const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
@@ -473,7 +500,7 @@ mod tests {
             append(&mut tar, &format!("blobs/sha256/{hash}"), bytes);
             json!({"mediaType": media_type, "digest": format!("sha256:{hash}"), "size": bytes.len()})
         };
-        let layer = blob(LAYER, &[0; 1024]);
+        let layer = blob(LAYER, layer_bytes);
         let config = blob(
             IMAGE_CONFIG,
             &serde_json::to_vec(&json!({
@@ -537,6 +564,66 @@ sha256 = "{zero_hash}"
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         tar.append_data(&mut header, name, bytes).unwrap();
+    }
+
+    #[test]
+    fn realm_verifier_accepts_a_signed_oci_archive_larger_than_64_mib() {
+        use actr_protocol::{PackageSigningKey, realm_profile::RealmPackage};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let folder = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public_key = key.verifying_key();
+        let limit = 64 * 1024 * 1024;
+        let layer = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o444);
+            header.set_size(limit);
+            tar.append_data(
+                &mut header,
+                "app/model.gguf",
+                std::io::repeat(0).take(limit),
+            )
+            .unwrap();
+            tar.into_inner().unwrap()
+        };
+        let diff_id = format!("sha256:{}", hex::encode(Sha256::digest(&layer)));
+        let manifest = image_with_layer(folder.path(), diff_id, &layer);
+        let actor_type = manifest.actor_type();
+        let mut file = tempfile::tempfile().unwrap();
+        let limits = OciLimits {
+            archive_bytes: 2 * limit,
+            unpacked_layer_bytes: 2 * limit,
+        };
+        pack_oci_package(manifest, folder.path(), &key, &mut file, limits).unwrap();
+        assert!(file.metadata().unwrap().len() > limit);
+        file.rewind().unwrap();
+        let (digest, _) = hash_and_copy(&mut file, std::io::sink(), limits.archive_bytes).unwrap();
+        let reference: RealmPackage = serde_json::from_value(json!({
+            "type": actor_type,
+            "href": "https://cdn.example/echo.actr",
+            "sha256": hex::encode(digest),
+        }))
+        .unwrap();
+        let publisher_key: PackageSigningKey = serde_json::from_value(json!({
+            "id": actr_protocol::package_key_id(public_key.as_bytes()),
+            "status": "active",
+            "algorithm": "Ed25519",
+            "public_key": STANDARD.encode(public_key.as_bytes()),
+        }))
+        .unwrap();
+        file.rewind().unwrap();
+        let verified = crate::realm::verify_realm_oci_archive(
+            &reference,
+            file,
+            &[publisher_key],
+            limits,
+            folder.path(),
+        )
+        .unwrap();
+        assert_eq!(verified.archive_digest(), digest);
+        assert_eq!(verified.manifest().actor_type(), actor_type);
     }
 
     #[test]

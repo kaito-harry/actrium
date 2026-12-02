@@ -448,6 +448,26 @@ fn native_and_linked_services_match_exports_but_not_imported_contracts() {
     }
 }
 
+#[test]
+fn oci_service_matches_only_its_selected_export() {
+    let signer = SigningKey::from_bytes(&rand::random());
+    let (_, service) = package("actr.native/1", PROTO, &signer, None);
+    let mut service = verify_actor_package(&service, &signer.verifying_key())
+        .unwrap()
+        .manifest;
+    service.workload.profile = OCI_PROFILE.into();
+    service.workload.rpc_contract = Some(SERVICE_EXPORT.into());
+
+    let (_, front) = package(KEEL_GUEST_PROFILE_V1, PROTO, &signer, None);
+    let front = verify_actor_package(&front, &signer.verifying_key())
+        .unwrap()
+        .manifest;
+    check_realm_pair(&service, &front).unwrap();
+
+    service.workload.rpc_contract = Some(FRONT_CONTRACT.into());
+    assert!(check_realm_pair(&service, &front).is_err());
+}
+
 #[tokio::test]
 async fn fetches_a_signed_pair_and_rechecks_cached_archives() {
     let (docs, rk, mut profile, _) = fixture(PROTO);

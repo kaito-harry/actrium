@@ -164,7 +164,10 @@ pub mod dispatch;
 #[cfg(not(target_arch = "wasm32"))]
 mod package_runtime;
 #[cfg(not(target_arch = "wasm32"))]
-pub use package_runtime::{read_v2_lock as verified_package_lock, validate_realm_front_dependency};
+pub use package_runtime::{
+    read_v2_lock as verified_package_lock, read_v2_lock_with as verified_package_lock_with,
+    validate_realm_front_dependency,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod service_spec;
 

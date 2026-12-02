@@ -136,7 +136,8 @@ pub fn read_v2_lock(
     })
 }
 
-pub(crate) fn read_v2_lock_with(
+/// Read and validate lock metadata using a reader for the authenticated package files.
+pub fn read_v2_lock_with(
     manifest: &ActorPackageManifest,
     read: impl Fn(&str) -> HyperResult<Vec<u8>>,
 ) -> HyperResult<Option<LockFile>> {

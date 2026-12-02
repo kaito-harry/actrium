@@ -12,6 +12,8 @@ use crate::actor_package::{
     ActorPackageManifest, InspectedActorPackage, KEEL_GUEST_PROFILE_V1,
     inspect_actor_package_bounded,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::oci::{OciArchive, OciLimits, VerifiedOciPackage};
 use crate::{PackError, util::sha256_hex};
 
 /// `keys` must come from the accepted Publisher Profile for `reference.type`.
@@ -37,23 +39,7 @@ pub fn verify_realm_archive(
         )));
     }
     let verified = inspect_actor_package_bounded(bytes, limit, limit)?;
-    let untrusted_key = || {
-        PackError::SignatureVerificationFailed(format!(
-            "The publisher does not trust the signing key for {}.",
-            reference.r#type
-        ))
-    };
-    let key = keys
-        .iter()
-        .find(|key| {
-            key.id == verified.manifest.signature.key_id
-                && reference
-                    .local_path
-                    .as_ref()
-                    .is_none_or(|local| local.matches_signing_key(key))
-        })
-        .ok_or_else(untrusted_key)?;
-    let key = key.verification_key().map_err(|_| untrusted_key())?;
+    let key = trusted_key(reference, &verified.manifest, keys)?;
     verified.verify_signature(&key).map_err(|_| {
         PackError::SignatureVerificationFailed(format!(
             "The signature for {} is invalid.",
@@ -61,14 +47,69 @@ pub fn verify_realm_archive(
         ))
     })?;
     verified.manifest.read_privacy_contract(bytes, limit)?;
-    let actual = verified.manifest.actor_type();
+    verify_archive_actor(reference, &verified.manifest)?;
+    Ok(verified)
+}
+
+/// Verify a downloadable OCI package from a bounded disk snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn verify_realm_oci_archive(
+    reference: &RealmPackage,
+    source: impl std::io::Read,
+    keys: &[PackageSigningKey],
+    limits: OciLimits,
+    staging_parent: &std::path::Path,
+) -> Result<VerifiedOciPackage, PackError> {
+    let archive = OciArchive::snapshot_in(source, limits, staging_parent)?;
+    let digest = hex::encode(archive.archive_digest());
+    if reference.fixed_digest() != Some(digest.as_str()) {
+        return Err(PackError::InvalidPackage(format!(
+            "{} does not match the selected SHA-256.",
+            reference.r#type
+        )));
+    }
+    let manifest = &archive.metadata().manifest;
+    verify_archive_actor(reference, manifest)?;
+    let key = trusted_key(reference, manifest, keys)?;
+    archive.verify(&key, Some(staging_parent))
+}
+
+fn trusted_key(
+    reference: &RealmPackage,
+    manifest: &ActorPackageManifest,
+    keys: &[PackageSigningKey],
+) -> Result<ed25519_dalek::VerifyingKey, PackError> {
+    let untrusted_key = || {
+        PackError::SignatureVerificationFailed(format!(
+            "The publisher does not trust the signing key for {}.",
+            reference.r#type
+        ))
+    };
+    keys.iter()
+        .find(|key| {
+            key.id == manifest.signature.key_id
+                && reference
+                    .local_path
+                    .as_ref()
+                    .is_none_or(|local| local.matches_signing_key(key))
+        })
+        .ok_or_else(untrusted_key)?
+        .verification_key()
+        .map_err(|_| untrusted_key())
+}
+
+fn verify_archive_actor(
+    reference: &RealmPackage,
+    manifest: &ActorPackageManifest,
+) -> Result<(), PackError> {
+    let actual = manifest.actor_type();
     if actual != reference.r#type {
         return Err(PackError::InvalidPackage(format!(
             "You selected {}, but the archive contains {actual}.",
             reference.r#type
         )));
     }
-    Ok(verified)
+    Ok(())
 }
 
 /// Check the signed manifests after both archives have passed `verify_realm_archive`.
@@ -80,25 +121,29 @@ pub fn check_realm_pair(
     let invalid = |reason: &str| PackError::InvalidPackage(reason.into());
     if !matches!(
         service.workload.profile.as_str(),
-        "actr.component/1" | "actr.native/1" | "actr.linked/1"
+        "actr.component/1" | "actr.native/1" | "actr.linked/1" | "actr.oci/1"
     ) {
         return Err(invalid("unsupported Realm Service workload profile"));
     }
     let service_type = ActrType::from_string_repr(&service.actor_type())
         .map_err(|error| PackError::InvalidPackage(error.to_string()))?;
     let front_contract = check_front_service_dependency(front, &service_type)?;
-    let matches_export = if service.workload.profile == "actr.component/1" {
-        let export = service
-            .component_rpc_contract()?
-            .ok_or_else(|| invalid("Service component has no exported RPC Proto"))?;
-        service
-            .files
-            .iter()
-            .any(|file| file.path == export && file.sha256 == front_contract.sha256)
-    } else {
-        service
+    let matches_export = match service.workload.profile.as_str() {
+        "actr.component/1" | "actr.oci/1" => {
+            let export = if service.workload.profile == "actr.component/1" {
+                service.component_rpc_contract()?
+            } else {
+                service.rpc_contract()?
+            }
+            .ok_or_else(|| invalid("Service has no exported RPC Proto"))?;
+            service
+                .files
+                .iter()
+                .any(|file| file.path == export && file.sha256 == front_contract.sha256)
+        }
+        _ => service
             .local_rpc_contracts()
-            .any(|file| file.sha256 == front_contract.sha256)
+            .any(|file| file.sha256 == front_contract.sha256),
     };
     if !matches_export {
         return Err(invalid(&format!(

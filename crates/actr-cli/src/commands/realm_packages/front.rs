@@ -73,23 +73,52 @@ pub async fn release(
             == Some(member.file.provider_id.as_str()),
         "this command requires a Realm under its Provider domain"
     );
-    release_with(
+    release_using(
         &member.file.realm,
         &member.file.provider_id,
         output,
         requested,
         &|url, limit| async move { download(&url, limit).await },
+        &download_archive,
         |request| member.send_with_outcome(request),
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn release_with<F, Fut, S, Reply>(
     realm: &str,
     provider: &str,
     output: &Path,
     requested: Option<RealmPackageSelection>,
     get: &F,
+    send: S,
+) -> Result<Value>
+where
+    F: Fn(String, usize) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+    S: FnOnce(MembershipRequest) -> Reply,
+    Reply: Future<Output = std::result::Result<Value, SendError>>,
+{
+    release_using(
+        realm,
+        provider,
+        output,
+        requested,
+        get,
+        &buffered_archive_download(get),
+        send,
+    )
+    .await
+}
+
+async fn release_using<F, Fut, S, Reply>(
+    realm: &str,
+    provider: &str,
+    output: &Path,
+    requested: Option<RealmPackageSelection>,
+    get: &F,
+    get_archive: &impl AsyncFn(&str, u64, File) -> Result<()>,
     send: S,
 ) -> Result<Value>
 where
@@ -215,7 +244,7 @@ where
             &state_path,
             selection.packages.keys().cloned().collect(),
             None,
-            get,
+            (get, get_archive),
         )
         .await?;
     }

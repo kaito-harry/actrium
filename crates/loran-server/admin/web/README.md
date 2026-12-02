@@ -23,7 +23,10 @@ requests permission and checks the archive before opening it.
 After the Owner connects an Admin device, use **Release packages** from the
 App detail page. Set `LORAN_PACKAGE_VERIFIER` in the AFP service environment
 to the current `actr` executable. The Issuer verifies the proposed archives
-against its Publisher pins before signing an updated Profile.
+against its Publisher pins before signing an updated Profile. The verifier
+downloads OCI Service packages up to 1 GiB to temporary files. Other package
+profiles have a 64 MiB archive limit. Allow space for the download, the verifier's
+private archive snapshot, and its staged OCI payload.
 
 To enable Service cutovers, also set `LORAN_ADMIN_READINESS_DIR` to a directory
 managed by the deployment operator. Create one subdirectory per full App ID
