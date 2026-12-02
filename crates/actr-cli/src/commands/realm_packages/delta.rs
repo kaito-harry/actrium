@@ -72,7 +72,7 @@ pub(super) async fn fetch(
         let mut response = download_response(
             segment_url.as_str(),
             segment.length,
-            Duration::from_secs(180),
+            Duration::from_secs(30 * 60),
         )
         .await?;
         let mut buffer = tempfile::tempfile()?;

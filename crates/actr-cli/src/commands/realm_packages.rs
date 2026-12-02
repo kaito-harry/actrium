@@ -119,6 +119,7 @@ async fn download_response(
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host, &addresses)
             .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
             .timeout(timeout)
             .build()?;
         let response = client
