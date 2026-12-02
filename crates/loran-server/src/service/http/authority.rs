@@ -156,7 +156,16 @@ async fn authority_composition(
         .map(|packages| {
             let endpoint = Url::parse(&format!("{origin}/actr/packages"))?;
             let artifacts = packages.artifacts.iter().map(PathBuf::from);
-            PackageDistributor::new(endpoint, artifacts).map_err(anyhow::Error::from)
+            let distributor = PackageDistributor::new(endpoint, artifacts)?;
+            if let Some(path) = &packages.delta_store {
+                anyhow::ensure!(
+                    path.is_absolute(),
+                    "packages.delta_store must be an absolute path"
+                );
+                Ok::<_, anyhow::Error>(distributor.with_delta_store(path.clone()))
+            } else {
+                Ok(distributor)
+            }
         })
         .transpose()?;
 
@@ -363,6 +372,7 @@ mod tests {
         };
         config.services.packages = Some(PackagesConfig {
             artifacts: vec![artifact.display().to_string()],
+            delta_store: None,
         });
         config
     }

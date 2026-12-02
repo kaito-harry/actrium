@@ -9,6 +9,7 @@ description = "Content-addressed .actr artifact hosting for Loran"
 readme = "README.md"
 
 [dependencies]
+actr-pack = { workspace = true }
 axum = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }

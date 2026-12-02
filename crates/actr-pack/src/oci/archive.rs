@@ -212,7 +212,7 @@ pub fn read_open_file_manifest(file: &mut File) -> Result<RuntimePackageManifest
     read_manifest(&mut archive).map(|(manifest, _)| manifest)
 }
 
-fn read_manifest(
+pub(super) fn read_manifest(
     archive: &mut ZipArchive<impl Read + Seek>,
 ) -> Result<(RuntimePackageManifest, Vec<u8>), PackError> {
     let raw = read_zip_entry_bounded(archive, "manifest.toml", MAX_MANIFEST)?;
@@ -335,7 +335,7 @@ fn verify_entries(
     Ok(())
 }
 
-fn open_zip<R: Read + Seek>(mut file: R) -> Result<ZipArchive<R>, PackError> {
+pub(super) fn open_zip<R: Read + Seek>(mut file: R) -> Result<ZipArchive<R>, PackError> {
     let (start, count) = preflight_directory(&mut file)?;
     let archive = ZipArchive::with_config(
         Config {
@@ -564,6 +564,73 @@ sha256 = "{zero_hash}"
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         tar.append_data(&mut header, name, bytes).unwrap();
+    }
+
+    #[test]
+    fn delta_reuses_a_layer_across_signed_package_versions() {
+        use crate::oci::delta::{Index, Store};
+
+        let directory = tempfile::tempdir().unwrap();
+        let layer = vec![7_u8; 128 * 1024];
+        let layer_digest = hex::encode(Sha256::digest(&layer));
+        let mut manifest =
+            image_with_layer(directory.path(), format!("sha256:{layer_digest}"), &layer);
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let store = Store::new(directory.path().join("store"));
+        let mut indexes = Vec::new();
+
+        for version in ["1.0.0", "1.0.1"] {
+            manifest.actor.version = version.into();
+            let mut package = tempfile::tempfile().unwrap();
+            pack_oci_package(
+                manifest.clone(),
+                directory.path(),
+                &key,
+                &mut package,
+                OciLimits::default(),
+            )
+            .unwrap();
+            let index = Index::from_oci(&mut package).unwrap();
+            assert!(
+                index
+                    .segments
+                    .iter()
+                    .any(|segment| segment.sha256 == layer_digest)
+            );
+
+            for segment in &index.segments {
+                package.seek(SeekFrom::Start(segment.offset)).unwrap();
+                store
+                    .cache_segment(segment, (&mut package).take(segment.length))
+                    .unwrap();
+            }
+            store.publish(&index).unwrap();
+            let mut assembled = tempfile::tempfile().unwrap();
+            store
+                .assemble(&store.index(&index.archive_sha256).unwrap(), &mut assembled)
+                .unwrap();
+            assembled.rewind().unwrap();
+            let verified = OciArchive::snapshot(assembled, OciLimits::default())
+                .unwrap()
+                .verify(&key.verifying_key(), None)
+                .unwrap();
+            assert_eq!(verified.manifest().actor.version, version);
+            indexes.push(index);
+        }
+        assert_ne!(indexes[0].archive_sha256, indexes[1].archive_sha256);
+        assert_eq!(
+            fs::metadata(store.blob_path(&layer_digest).unwrap())
+                .unwrap()
+                .len(),
+            layer.len() as u64
+        );
+        let mut invalid_index = indexes.pop().unwrap();
+        invalid_index.segments[0].offset += 1;
+        assert!(
+            invalid_index
+                .validate(&invalid_index.archive_sha256)
+                .is_err()
+        );
     }
 
     #[test]

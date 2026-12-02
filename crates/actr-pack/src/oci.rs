@@ -9,6 +9,9 @@ use crate::{ActorPackageManifest, PackError, egress};
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod delta;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
 mod layout;

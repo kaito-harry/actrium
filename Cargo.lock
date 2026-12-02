@@ -3649,6 +3649,7 @@ dependencies = [
 name = "loran-packages"
 version = "0.10.7"
 dependencies = [
+ "actr-pack",
  "axum",
  "hex",
  "serde",

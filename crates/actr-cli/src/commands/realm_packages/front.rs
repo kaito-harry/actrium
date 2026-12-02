@@ -118,7 +118,7 @@ async fn release_using<F, Fut, S, Reply>(
     output: &Path,
     requested: Option<RealmPackageSelection>,
     get: &F,
-    get_archive: &impl AsyncFn(&str, u64, File) -> Result<()>,
+    get_archive: &impl AsyncFn(&str, &str, u64, File, &Path) -> Result<()>,
     send: S,
 ) -> Result<Value>
 where

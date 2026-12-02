@@ -31,6 +31,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::realm_members::resolve_profile;
 
+mod delta;
 mod front;
 mod probe;
 pub(super) use front::release;
@@ -161,7 +162,24 @@ async fn download(address: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn download_archive(address: &str, limit: u64, file: File) -> Result<()> {
+async fn download_archive(
+    address: &str,
+    expected: &str,
+    limit: u64,
+    mut file: File,
+    output: &Path,
+) -> Result<()> {
+    if limit > ARCHIVE_LIMIT as u64 {
+        match delta::fetch(address, expected, &mut file, output, limit).await {
+            Ok(Some(())) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, "delta download failed; fetching the full archive")
+            }
+        }
+        file.set_len(0)?;
+        file.rewind()?;
+    }
     let timeout = if limit > ARCHIVE_LIMIT as u64 {
         180
     } else {
@@ -181,12 +199,14 @@ async fn download_archive(address: &str, limit: u64, file: File) -> Result<()> {
 }
 
 #[cfg(test)]
-fn buffered_archive_download<F, Fut>(get: &F) -> impl AsyncFn(&str, u64, File) -> Result<()> + '_
+fn buffered_archive_download<F, Fut>(
+    get: &F,
+) -> impl AsyncFn(&str, &str, u64, File, &Path) -> Result<()> + '_
 where
     F: Fn(String, usize) -> Fut,
     Fut: Future<Output = Result<Vec<u8>>>,
 {
-    async move |url: &str, limit: u64, mut file: File| {
+    async move |url: &str, _: &str, limit: u64, mut file: File, _: &Path| {
         file.write_all(&get(url.to_owned(), limit as usize).await?)?;
         Ok(())
     }
@@ -302,16 +322,22 @@ async fn archive(
     keys: &PublisherKeys,
     path: &Path,
     limit: u64,
-    get_archive: &impl AsyncFn(&str, u64, File) -> Result<()>,
+    get_archive: &impl AsyncFn(&str, &str, u64, File, &Path) -> Result<()>,
 ) -> Result<ArchiveMetadata> {
     let directory = path.parent().context("missing cache directory")?;
     match File::open(path) {
         Ok(file) => file_metadata(reference, keys, file, directory, limit),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let temp = NamedTempFile::new_in(directory)?;
-            get_archive(&reference.href, limit, temp.reopen()?)
-                .await
-                .with_context(|| format!("Could not download {}.", reference.r#type))?;
+            get_archive(
+                &reference.href,
+                &reference.sha256,
+                limit,
+                temp.reopen()?,
+                directory,
+            )
+            .await
+            .with_context(|| format!("Could not download {}.", reference.r#type))?;
             let metadata = file_metadata(reference, keys, temp.reopen()?, directory, limit)?;
             temp.as_file().sync_all()?;
             temp.persist(path)?;
@@ -426,7 +452,7 @@ where
 async fn fetch_using<F, Fut>(
     args: &FetchArgs,
     get: &F,
-    get_archive: &impl AsyncFn(&str, u64, File) -> Result<()>,
+    get_archive: &impl AsyncFn(&str, &str, u64, File, &Path) -> Result<()>,
 ) -> Result<Value>
 where
     F: Fn(String, usize) -> Fut,
@@ -512,7 +538,7 @@ where
 async fn check_selection_using<F, Fut>(
     args: &CheckArgs,
     get: &F,
-    get_archive: &impl AsyncFn(&str, u64, File) -> Result<()>,
+    get_archive: &impl AsyncFn(&str, &str, u64, File, &Path) -> Result<()>,
 ) -> Result<Value>
 where
     F: Fn(String, usize) -> Fut,
@@ -583,7 +609,10 @@ async fn prepare_selection<F, Fut>(
     path: &Path,
     roots: Vec<String>,
     local_front: Option<&Path>,
-    downloads: (&F, &impl AsyncFn(&str, u64, File) -> Result<()>),
+    downloads: (
+        &F,
+        &impl AsyncFn(&str, &str, u64, File, &Path) -> Result<()>,
+    ),
 ) -> Result<Value>
 where
     F: Fn(String, usize) -> Fut,

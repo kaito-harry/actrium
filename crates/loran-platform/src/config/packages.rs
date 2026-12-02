@@ -8,6 +8,8 @@ pub struct PackagesConfig {
     /// Absolute paths of local `.actr` files, each served by its SHA-256 digest.
     #[serde(default)]
     pub artifacts: Vec<String>,
+    /// Private store populated by the operator with verified package indexes and blobs.
+    pub delta_store: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]

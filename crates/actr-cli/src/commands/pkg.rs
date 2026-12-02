@@ -27,6 +27,8 @@ use crate::commands::package_build::{
 };
 use crate::core::{Command, CommandContext, CommandResult, ComponentType};
 
+mod delta;
+
 #[derive(Args, Debug)]
 pub struct PkgArgs {
     #[command(subcommand)]
@@ -37,6 +39,8 @@ pub struct PkgArgs {
 pub enum PkgCommand {
     /// Pack and sign one actr-package/2 archive from prebuilt payloads.
     Pack(PkgPackArgs),
+    /// Prepare or publish an exact OCI package through a content-addressed store.
+    Delta(delta::Args),
     /// Write and sign a flat package manifest from a workload project configuration.
     Sign(PkgSignArgs),
     /// Verify the signature and contents of one .actr archive.
@@ -142,6 +146,7 @@ pub struct PkgKeygenArgs {
 impl Command for PkgArgs {
     async fn execute(&self, _ctx: &CommandContext) -> Result<CommandResult> {
         match &self.command {
+            PkgCommand::Delta(a) => return a.execute(),
             PkgCommand::Pack(a) => execute_pack(a, keychain_fallback(a.key.is_some())?.as_deref())?,
             PkgCommand::Sign(a) => {
                 execute_sign(a, keychain_fallback(a.key.is_some())?.as_deref()).await?

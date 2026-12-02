@@ -5,6 +5,7 @@
 //! point at it. It does not resolve URI targets and is not advertised in the
 //! authority descriptor.
 
+use actr_pack::oci::delta::{Index, Store, copy_verified};
 use axum::{
     Json, Router,
     body::Body,
@@ -38,6 +39,7 @@ pub struct PackageDistributor {
     artifact_endpoint: Url,
     /// Configured artifacts keyed by their lowercase hex SHA-256 digest.
     artifacts: Arc<HashMap<String, Artifact>>,
+    delta_store: Option<Store>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +146,13 @@ impl PackageDistributor {
         Ok(Self {
             artifact_endpoint,
             artifacts: Arc::new(indexed),
+            delta_store: None,
         })
+    }
+
+    pub fn with_delta_store(mut self, directory: PathBuf) -> Self {
+        self.delta_store = Some(Store::new(directory));
+        self
     }
 
     /// Download URLs of all hosted artifacts, each suitable for a Realm
@@ -161,6 +169,8 @@ impl PackageDistributor {
         let state = Arc::new(self);
         Router::new()
             .route("/artifact", get(get_artifact))
+            .route("/artifact/index", get(get_index))
+            .route("/artifact/segment", get(get_segment))
             .with_state(state)
     }
 }
@@ -169,16 +179,23 @@ async fn get_artifact(
     State(state): State<Arc<PackageDistributor>>,
     Query(query): Query<ArtifactQuery>,
 ) -> Result<Response, PackageHttpError> {
-    let artifact = state
-        .artifacts
-        .get(&query.sha256)
-        .ok_or(PackageHttpError::NotFound)?
-        .clone();
+    let Some(artifact) = state.artifacts.get(&query.sha256).cloned() else {
+        let (store, index) = lookup_index(&state, &query.sha256).await?;
+        let size = index.archive_size;
+        let file = tokio::task::spawn_blocking(move || {
+            let mut snapshot = tempfile::tempfile()?;
+            store.assemble(&index, &mut snapshot)?;
+            snapshot.rewind()?;
+            Ok::<_, actr_pack::PackError>(snapshot)
+        })
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+        return response(file, size, &query.sha256, "application/zip");
+    };
     let digest = query.sha256;
     let expected = digest.clone();
     let size = artifact.size;
-    let unavailable =
-        |error: &dyn std::error::Error| PackageHttpError::Unavailable(error.to_string());
     // Verify the exact bytes served without retaining the entire archive in memory.
     let file = tokio::task::spawn_blocking(move || {
         let source = File::open(artifact.path)?;
@@ -193,19 +210,87 @@ async fn get_artifact(
         Ok::<_, io::Error>(Some(snapshot))
     })
     .await
-    .map_err(|error| unavailable(&error))?
-    .map_err(|error| unavailable(&error))?
+    .map_err(unavailable)?
+    .map_err(unavailable)?
     .ok_or(PackageHttpError::NotFound)?;
 
+    response(file, size, &digest, "application/zip")
+}
+
+fn unavailable(error: impl std::fmt::Display) -> PackageHttpError {
+    PackageHttpError::Unavailable(error.to_string())
+}
+
+async fn lookup_index(
+    state: &PackageDistributor,
+    digest: &str,
+) -> Result<(Store, Index), PackageHttpError> {
+    let store = state
+        .delta_store
+        .clone()
+        .ok_or(PackageHttpError::NotFound)?;
+    let wanted = digest.to_owned();
+    let index = tokio::task::spawn_blocking({
+        let store = store.clone();
+        move || store.index(&wanted)
+    })
+    .await
+    .map_err(unavailable)?
+    .map_err(|_| PackageHttpError::NotFound)?;
+    Ok((store, index))
+}
+
+async fn get_index(
+    State(state): State<Arc<PackageDistributor>>,
+    Query(query): Query<ArtifactQuery>,
+) -> Result<Json<Index>, PackageHttpError> {
+    let (_, index) = lookup_index(&state, &query.sha256).await?;
+    Ok(Json(index))
+}
+
+#[derive(Deserialize)]
+struct SegmentQuery {
+    sha256: String,
+    segment: String,
+}
+
+async fn get_segment(
+    State(state): State<Arc<PackageDistributor>>,
+    Query(query): Query<SegmentQuery>,
+) -> Result<Response, PackageHttpError> {
+    let (store, index) = lookup_index(&state, &query.sha256).await?;
+    let segment = index
+        .segments
+        .into_iter()
+        .find(|segment| segment.sha256 == query.segment)
+        .ok_or(PackageHttpError::NotFound)?;
+    let size = segment.length;
+    let file = tokio::task::spawn_blocking(move || {
+        let mut snapshot = tempfile::tempfile()?;
+        copy_verified(&segment, store.open_blob(&segment)?, &mut snapshot)?;
+        snapshot.rewind()?;
+        Ok::<_, actr_pack::PackError>(snapshot)
+    })
+    .await
+    .map_err(unavailable)?
+    .map_err(unavailable)?;
+    response(file, size, &query.segment, "application/octet-stream")
+}
+
+fn response(
+    file: File,
+    size: u64,
+    digest: &str,
+    media_type: &'static str,
+) -> Result<Response, PackageHttpError> {
     let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
     let mut response = Response::new(Body::from_stream(stream));
     response
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/zip"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -297,6 +382,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn serves_a_published_index_and_only_its_segments() {
+        use actr_pack::oci::delta::Segment;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let bytes = b"metadata-model";
+        let index = Index {
+            version: 1,
+            archive_size: bytes.len() as u64,
+            archive_sha256: hex::encode(Sha256::digest(bytes)),
+            segments: vec![
+                Segment {
+                    offset: 0,
+                    length: 9,
+                    sha256: hex::encode(Sha256::digest(b"metadata-")),
+                },
+                Segment {
+                    offset: 9,
+                    length: 5,
+                    sha256: hex::encode(Sha256::digest(b"model")),
+                },
+            ],
+        };
+        for segment in &index.segments {
+            let start = segment.offset as usize;
+            let end = start + segment.length as usize;
+            store.cache_segment(segment, &bytes[start..end]).unwrap();
+        }
+        store.publish(&index).unwrap();
+        let app = PackageDistributor::new(
+            Url::parse("https://packages.example/actr/packages").unwrap(),
+            [],
+        )
+        .unwrap()
+        .with_delta_store(dir.path().to_owned())
+        .router();
+        let request = |suffix: &str| {
+            let mut uri = format!("/artifact{suffix}");
+            if uri.contains('?') {
+                uri.push('&');
+            } else {
+                uri.push('?');
+            }
+            uri.push_str(&format!("sha256={}", index.archive_sha256));
+            Request::get(uri).body(Body::empty()).unwrap()
+        };
+        let get = |suffix| app.clone().oneshot(request(suffix));
+        let response = get("/index").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Index>(&to_bytes(response.into_body(), 4096).await.unwrap())
+                .unwrap(),
+            index
+        );
+        let part = format!("/segment?segment={}", index.segments[1].sha256);
+        let response = get(&part).await.unwrap();
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap().as_ref(),
+            b"model"
+        );
+        let response = get("").await.unwrap();
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap().as_ref(),
+            bytes
+        );
+        assert_eq!(
+            get("/segment?segment=wrong").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]
