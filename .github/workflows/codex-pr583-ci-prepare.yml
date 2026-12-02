@@ -1,0 +1,66 @@
+name: Prepare PR 583 CI dependency repairs
+on:
+  push:
+    branches: [codex/pr583-ci-repair-20261202]
+permissions:
+  contents: write
+jobs:
+  admin:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/loran-server/admin/web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Prepare pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+      - name: Update lockfiles with the package managers
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit
+          pnpm --ignore-workspace install --lockfile-only --ignore-scripts
+          sha256sum package-lock.json pnpm-lock.yaml
+      - name: Upload lockfiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr583-admin-lockfiles
+          path: |
+            crates/loran-server/admin/web/package-lock.json
+            crates/loran-server/admin/web/pnpm-lock.yaml
+      - name: Save generated lockfiles to temporary branch
+        continue-on-error: true
+        working-directory: .
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add crates/loran-server/admin/web/package-lock.json crates/loran-server/admin/web/pnpm-lock.yaml
+          if ! git diff --cached --quiet; then
+            git commit -m 'chore: generate CI repair lockfiles [skip ci]'
+            git push origin HEAD:codex/pr583-ci-repair-20261202
+          fi
+      - name: Install exact production and build dependencies
+        run: pnpm --ignore-workspace install --frozen-lockfile
+      - name: Audit production dependencies
+        run: pnpm run audit:dependencies
+      - name: Build Admin UI
+        run: pnpm run build
+  typescript:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: packages/actr-typescript
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install TypeScript dependencies
+        run: npm install
+      - name: Check formatting
+        run: npm run format
+      - name: Run lint
+        run: npm run lint
