@@ -6,6 +6,7 @@ permissions:
   contents: write
 jobs:
   admin:
+    if: false
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -66,6 +67,10 @@ jobs:
           node-version: "24"
       - name: Install TypeScript dependencies
         run: npm install
+      - name: Summarize TypeScript dependency audit
+        run: |
+          npm audit --json > /tmp/pr583-typescript-audit.json || true
+          node -e 'const a=require("/tmp/pr583-typescript-audit.json"); console.log(JSON.stringify(Object.entries(a.vulnerabilities || {}).map(([name,v]) => ({name,severity:v.severity,via:v.via,range:v.range,isDirect:v.isDirect}))))'
       - name: Check formatting
         run: npm run format
       - name: Run lint
