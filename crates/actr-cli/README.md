@@ -41,6 +41,11 @@ protocol's JCS and detached Ed25519 implementation, derives every package key ID
 from its public key, and checks the result with the consumer's acceptance path.
 Both commands work offline outside a project.
 
+To publish an already signed package to an operator-managed Loran store, use
+`actr pkg publish --package service.actr --to ssh://operator@host/absolute/store`.
+See the [package hosting guide](../loran-packages/README.md#publish-a-package)
+for server setup and the resulting download URL.
+
 The default sequence is `1`, valid for 30 days. For an update with the same
 Profile signing key, increase `--sequence` and renew before expiry; change the
 validity with `--valid-for-days`. The command constructs a Profile with one

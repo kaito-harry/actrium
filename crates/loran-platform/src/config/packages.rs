@@ -9,7 +9,8 @@ pub struct PackagesConfig {
     #[serde(default)]
     pub artifacts: Vec<String>,
     /// Private store populated by the operator with verified package indexes and blobs.
-    pub delta_store: Option<std::path::PathBuf>,
+    #[serde(default, alias = "delta_store")]
+    pub store: Option<std::path::PathBuf>,
 }
 
 #[cfg(test)]
@@ -28,5 +29,14 @@ mod tests {
             artifact = "/srv/actr/echo.actr"
         "#;
         assert!(toml::from_str::<PackagesConfig>(retired).is_err());
+    }
+
+    #[test]
+    fn accepts_the_previous_store_name() {
+        let config: PackagesConfig = toml::from_str("delta_store = '/srv/actr/packages'").unwrap();
+        assert_eq!(
+            config.store.as_deref(),
+            Some(std::path::Path::new("/srv/actr/packages"))
+        );
     }
 }

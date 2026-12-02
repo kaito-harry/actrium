@@ -35,12 +35,38 @@ pub(super) async fn fetch(
         .or_else(|| dirs::home_dir().map(|home| home.join(".actr/cache/packages")));
     let Some(store) = store else { return Ok(None) };
     let store = Store::new(store);
-    let index = match store.index(&digest) {
+    fetch_using(
+        &url,
+        &digest,
+        output,
+        directory,
+        limit,
+        &store,
+        (&download_index, &download_segment),
+    )
+    .await?;
+    Ok(Some(()))
+}
+
+async fn fetch_using(
+    url: &Url,
+    digest: &str,
+    output: &mut File,
+    directory: &Path,
+    limit: u64,
+    store: &Store,
+    downloads: (
+        &impl AsyncFn(&str) -> Result<Vec<u8>>,
+        &impl AsyncFn(&str, &Segment, &Store) -> Result<()>,
+    ),
+) -> Result<()> {
+    let (get_index, get_segment) = downloads;
+    let index = match store.index(digest) {
         Ok(index) => index,
         Err(_) => {
-            let index_url = endpoint(&url, "index");
-            let bytes = download(index_url.as_str(), MAX_INDEX_BYTES as usize).await?;
-            Index::parse(&bytes, &digest)?
+            let index_url = endpoint(url, "index");
+            let bytes = get_index(index_url.as_str()).await?;
+            Index::parse(&bytes, digest)?
         }
     };
     ensure!(
@@ -51,14 +77,14 @@ pub(super) async fn fetch(
     let previous = reusable_layers(directory);
     let mut transferred = 0;
     let mut reused = 0;
-    let mut segment_url = endpoint(&url, "segment");
+    let mut segment_url = endpoint(url, "segment");
     for segment in &index.segments {
-        if cached(&store, segment) {
+        if cached(store, segment) {
             reused += segment.length;
             continue;
         }
         if let Some((path, offset)) = previous.get(&segment.sha256)
-            && reuse(&store, segment, path, *offset).is_ok()
+            && reuse(store, segment, path, *offset).is_ok()
         {
             reused += segment.length;
             continue;
@@ -67,31 +93,36 @@ pub(super) async fn fetch(
         segment_url
             .query_pairs_mut()
             .clear()
-            .append_pair("sha256", &digest)
+            .append_pair("sha256", digest)
             .append_pair("segment", &segment.sha256);
-        let mut response = download_response(
-            segment_url.as_str(),
-            segment.length,
-            Duration::from_secs(30 * 60),
-        )
-        .await?;
-        let mut buffer = tempfile::tempfile()?;
-        let mut remaining = segment.length;
-        while let Some(chunk) = response.chunk().await? {
-            remaining = remaining
-                .checked_sub(chunk.len() as u64)
-                .context("delta segment exceeds its declared size")?;
-            buffer.write_all(&chunk)?;
-        }
-        ensure!(remaining == 0, "delta segment is truncated");
-        buffer.rewind()?;
-        store.cache_segment(segment, buffer)?;
+        get_segment(segment_url.as_str(), segment, store).await?;
         transferred += segment.length;
     }
     store.assemble(&index, output)?;
     store.publish(&index)?;
     tracing::info!(archive = %digest, transferred_bytes = transferred, reused_bytes = reused, "assembled delta archive");
-    Ok(Some(()))
+    Ok(())
+}
+
+async fn download_index(address: &str) -> Result<Vec<u8>> {
+    download(address, MAX_INDEX_BYTES as usize).await
+}
+
+async fn download_segment(address: &str, segment: &Segment, store: &Store) -> Result<()> {
+    let mut response =
+        download_response(address, segment.length, Duration::from_secs(30 * 60)).await?;
+    let mut buffer = tempfile::tempfile()?;
+    let mut remaining = segment.length;
+    while let Some(chunk) = response.chunk().await? {
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .context("delta segment exceeds its declared size")?;
+        buffer.write_all(&chunk)?;
+    }
+    ensure!(remaining == 0, "delta segment is truncated");
+    buffer.rewind()?;
+    store.cache_segment(segment, buffer)?;
+    Ok(())
 }
 
 fn endpoint(url: &Url, entry: &str) -> Url {
@@ -140,3 +171,7 @@ fn reuse(store: &Store, segment: &Segment, path: &Path, offset: u64) -> Result<(
     store.cache_segment(segment, file.take(segment.length))?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "delta_tests.rs"]
+mod tests;

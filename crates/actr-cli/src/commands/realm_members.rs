@@ -197,8 +197,8 @@ impl From<SendError> for anyhow::Error {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout of a whole Realm request, reply included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Allow the Issuer's two-minute package verification before it signs the Profile.
-const PACKAGE_RELEASE_TIMEOUT: Duration = Duration::from_secs(150);
+/// Allow the Issuer's five-minute package verification and time for its reply.
+const PACKAGE_RELEASE_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// HTTP client for membership and realm-management requests: with
 /// timeouts, and without redirects, so a signed request (or an invite

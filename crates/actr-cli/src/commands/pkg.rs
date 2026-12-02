@@ -1,9 +1,10 @@
-//! `actr pkg` — local package operations (pack, sign, verify, keygen).
+//! `actr pkg` — package operations (pack, publish, sign, verify, keygen).
 //!
 //! ## Subcommands
 //!
 //! ```text
 //! actr pkg pack     [--manifest-path FILE] [--payload-root DIR] --output FILE
+//! actr pkg publish  --package FILE --to ssh://USER@HOST/ABSOLUTE/STORE
 //! actr pkg sign     [--manifest-path FILE] [--key FILE] [--binary FILE]
 //! actr pkg verify   --package FILE [--pubkey FILE]
 //! actr pkg keygen   [--output FILE] [--no-register] [--public-key-output FILE]
@@ -27,7 +28,7 @@ use crate::commands::package_build::{
 };
 use crate::core::{Command, CommandContext, CommandResult, ComponentType};
 
-mod delta;
+mod publish;
 
 #[derive(Args, Debug)]
 pub struct PkgArgs {
@@ -39,8 +40,8 @@ pub struct PkgArgs {
 pub enum PkgCommand {
     /// Pack and sign one actr-package/2 archive from prebuilt payloads.
     Pack(PkgPackArgs),
-    /// Prepare or publish an exact OCI package through a content-addressed store.
-    Delta(delta::Args),
+    /// Publish a signed package to an operator-managed package server.
+    Publish(publish::Args),
     /// Write and sign a flat package manifest from a workload project configuration.
     Sign(PkgSignArgs),
     /// Verify the signature and contents of one .actr archive.
@@ -146,7 +147,10 @@ pub struct PkgKeygenArgs {
 impl Command for PkgArgs {
     async fn execute(&self, _ctx: &CommandContext) -> Result<CommandResult> {
         match &self.command {
-            PkgCommand::Delta(a) => return a.execute(),
+            PkgCommand::Publish(a) => {
+                let keychain = keychain_fallback(a.pubkey.is_some() || a.internal_receive)?;
+                return publish::execute(a, keychain.as_deref());
+            }
             PkgCommand::Pack(a) => execute_pack(a, keychain_fallback(a.key.is_some())?.as_deref())?,
             PkgCommand::Sign(a) => {
                 execute_sign(a, keychain_fallback(a.key.is_some())?.as_deref()).await?
@@ -168,7 +172,7 @@ impl Command for PkgArgs {
     }
 
     fn description(&self) -> &str {
-        "Local package operations (pack, sign, verify, keygen)"
+        "Package operations (pack, publish, sign, verify, keygen)"
     }
 }
 

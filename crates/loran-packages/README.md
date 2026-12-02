@@ -29,23 +29,26 @@ store, or a CDN without changing the Actor.
 
 See the [Actr Realm Profile specification](../../actr/protocols/realm-profile.md).
 
-## OCI delta packages
+## Publish a package
 
-Set `[services.packages].delta_store` to an absolute operator-managed directory.
-The distributor serves the published indexes and their segments at
-`/actr/packages/artifact/index?sha256=<archive-digest>` and
-`/actr/packages/artifact/segment?sha256=<archive-digest>&segment=<segment-digest>`.
-The existing artifact URL provides the complete assembled archive. Only published
-indexes are visible.
+Set `[services.packages].store` to an absolute operator-managed directory.
+Install a compatible `actr` executable on the distributor host and give the
+authorized SSH account access to that directory. Then publish a signed package:
 
-Prepare a signed OCI archive with `actr pkg delta prepare --package FILE
---store STAGING --index INDEX`. Copy `STAGING/blobs/` with authenticated
-deployment access and skip blobs already present by SHA-256. Transfer the index
-to a staging path. On the distributor host run `actr pkg delta publish --store
-STORE --index INDEX --pubkey PUBLISHER_KEY` to verify the signed package and
-publish the index. A failed verification leaves the index unpublished.
+```sh
+actr pkg publish --package service.actr \
+  --to ssh://operator@packages.example/srv/actr/packages
+```
 
-`actr realm fetch-packages` can reuse verified blobs from
-`~/.actr/cache/packages` or OCI layers in an older archive under its output
-directory. Completed segments can be reused after an interrupted download. The
-final archive still goes through Realm SHA-256 and Publisher verification.
+The command uses the configured Publisher keychain, or `--pubkey` to specify a
+verification key. SSH authenticates the operator and the host. Publication
+verifies the complete archive against that key before making it available; the
+operator is responsible for trusting the selected Publisher key. A failed or
+interrupted upload does not publish an index. Uploads and subsequent downloads
+automatically reuse previously verified content where possible.
+
+The result includes the whole-archive SHA-256. With the standard route, use
+`https://packages.example/actr/packages/artifact?sha256=<digest>` as the
+Realm Profile package URL. `actr realm fetch-packages` verifies the downloaded
+archive against the selected digest and the Publisher Profile. An ordinary
+full-archive download remains available when content reuse is unavailable.

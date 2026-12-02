@@ -14,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,6 +26,10 @@ use std::{
 };
 use thiserror::Error;
 use url::Url;
+
+// A response owns one verified temporary snapshot until it has been streamed
+// or dropped. Keep the bound even if a client disconnects during verification.
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 
 #[derive(Error, Debug)]
 pub enum PackageDistributorError {
@@ -39,7 +44,8 @@ pub struct PackageDistributor {
     artifact_endpoint: Url,
     /// Configured artifacts keyed by their lowercase hex SHA-256 digest.
     artifacts: Arc<HashMap<String, Artifact>>,
-    delta_store: Option<Store>,
+    store: Option<Store>,
+    downloads: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,12 +152,13 @@ impl PackageDistributor {
         Ok(Self {
             artifact_endpoint,
             artifacts: Arc::new(indexed),
-            delta_store: None,
+            store: None,
+            downloads: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
         })
     }
 
-    pub fn with_delta_store(mut self, directory: PathBuf) -> Self {
-        self.delta_store = Some(Store::new(directory));
+    pub fn with_store(mut self, directory: PathBuf) -> Self {
+        self.store = Some(Store::new(directory));
         self
     }
 
@@ -182,22 +189,24 @@ async fn get_artifact(
     let Some(artifact) = state.artifacts.get(&query.sha256).cloned() else {
         let (store, index) = lookup_index(&state, &query.sha256).await?;
         let size = index.archive_size;
-        let file = tokio::task::spawn_blocking(move || {
+        let permit = download_permit(&state).await?;
+        let (file, permit) = tokio::task::spawn_blocking(move || {
             let mut snapshot = tempfile::tempfile()?;
             store.assemble(&index, &mut snapshot)?;
             snapshot.rewind()?;
-            Ok::<_, actr_pack::PackError>(snapshot)
+            Ok::<_, actr_pack::PackError>((snapshot, permit))
         })
         .await
         .map_err(unavailable)?
         .map_err(unavailable)?;
-        return response(file, size, &query.sha256, "application/zip");
+        return response(file, size, &query.sha256, "application/zip", permit);
     };
     let digest = query.sha256;
     let expected = digest.clone();
     let size = artifact.size;
+    let permit = download_permit(&state).await?;
     // Verify the exact bytes served without retaining the entire archive in memory.
-    let file = tokio::task::spawn_blocking(move || {
+    let (file, permit) = tokio::task::spawn_blocking(move || {
         let source = File::open(artifact.path)?;
         if source.metadata()?.len() != size {
             return Ok(None);
@@ -207,14 +216,26 @@ async fn get_artifact(
             return Ok(None);
         }
         snapshot.rewind()?;
-        Ok::<_, io::Error>(Some(snapshot))
+        Ok::<_, io::Error>(Some((snapshot, permit)))
     })
     .await
     .map_err(unavailable)?
     .map_err(unavailable)?
     .ok_or(PackageHttpError::NotFound)?;
 
-    response(file, size, &digest, "application/zip")
+    response(file, size, &digest, "application/zip", permit)
+}
+
+async fn download_permit(
+    state: &PackageDistributor,
+) -> Result<tokio::sync::OwnedSemaphorePermit, PackageHttpError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state.downloads.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| PackageHttpError::Unavailable("package downloads are busy; retry later".into()))?
+    .map_err(|_| PackageHttpError::Unavailable("package distributor is unavailable".into()))
 }
 
 fn unavailable(error: impl std::fmt::Display) -> PackageHttpError {
@@ -225,10 +246,7 @@ async fn lookup_index(
     state: &PackageDistributor,
     digest: &str,
 ) -> Result<(Store, Index), PackageHttpError> {
-    let store = state
-        .delta_store
-        .clone()
-        .ok_or(PackageHttpError::NotFound)?;
+    let store = state.store.clone().ok_or(PackageHttpError::NotFound)?;
     let wanted = digest.to_owned();
     let index = tokio::task::spawn_blocking({
         let store = store.clone();
@@ -265,16 +283,23 @@ async fn get_segment(
         .find(|segment| segment.sha256 == query.segment)
         .ok_or(PackageHttpError::NotFound)?;
     let size = segment.length;
-    let file = tokio::task::spawn_blocking(move || {
+    let permit = download_permit(&state).await?;
+    let (file, permit) = tokio::task::spawn_blocking(move || {
         let mut snapshot = tempfile::tempfile()?;
         copy_verified(&segment, store.open_blob(&segment)?, &mut snapshot)?;
         snapshot.rewind()?;
-        Ok::<_, actr_pack::PackError>(snapshot)
+        Ok::<_, actr_pack::PackError>((snapshot, permit))
     })
     .await
     .map_err(unavailable)?
     .map_err(unavailable)?;
-    response(file, size, &query.segment, "application/octet-stream")
+    response(
+        file,
+        size,
+        &query.segment,
+        "application/octet-stream",
+        permit,
+    )
 }
 
 fn response(
@@ -282,8 +307,13 @@ fn response(
     size: u64,
     digest: &str,
     media_type: &'static str,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response, PackageHttpError> {
-    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    let stream =
+        tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file)).map(move |part| {
+            let _ = &permit;
+            part
+        });
     let mut response = Response::new(Body::from_stream(stream));
     response
         .headers_mut()
@@ -419,7 +449,7 @@ mod tests {
             [],
         )
         .unwrap()
-        .with_delta_store(dir.path().to_owned())
+        .with_store(dir.path().to_owned())
         .router();
         let request = |suffix: &str| {
             let mut uri = format!("/artifact{suffix}");
@@ -454,6 +484,29 @@ mod tests {
             get("/segment?segment=wrong").await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn bounds_active_snapshots_until_responses_are_dropped() {
+        let (_directory, _artifact, distributor, bytes) = fixture();
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let app = distributor.router();
+        let request = || {
+            Request::get(format!("/artifact?sha256={sha256}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut responses = Vec::new();
+        for _ in 0..MAX_CONCURRENT_DOWNLOADS {
+            let response = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            responses.push(response);
+        }
+        let mut waiting = Box::pin(app.clone().oneshot(request()));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        responses.pop();
+        let response = waiting.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]

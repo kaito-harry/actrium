@@ -89,7 +89,7 @@ pub enum Commands {
     // ── resources (grouped) ──
     /// Local dependency management (install)
     Deps(DepsArgs),
-    /// Local package operations (sign, verify, keygen)
+    /// Package operations (pack, publish, sign, verify, keygen)
     Pkg(PkgArgs),
     /// Inspect and reconcile the OCI execution environment
     Oci(OciArgs),
