@@ -203,7 +203,7 @@ export interface AspManagedService {
   name: string;
   state: string;
   realm: string;
-  actor_id: string | null;
+  actr_id: string | null;
   pool_online: boolean;
   health: "ready" | "not_ready" | "unknown";
   health_reason: string | null;

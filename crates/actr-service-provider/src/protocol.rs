@@ -202,7 +202,7 @@ pub struct ManagedService {
     pub name: String,
     pub state: String,
     pub realm: String,
-    pub actor_id: Option<String>,
+    pub actr_id: Option<String>,
     pub pool_online: bool,
     pub health: WorkloadHealth,
     pub health_reason: Option<String>,
@@ -308,7 +308,8 @@ pub struct Report {
     pub service_id: Uuid,
     pub revision: u64,
     pub phase: Phase,
-    pub actor_id: Option<String>,
+    #[serde(alias = "actor_id")]
+    pub actr_id: Option<String>,
     pub detail: String,
 }
 

@@ -63,7 +63,8 @@ pub struct Service {
     pub pool_id: Option<Uuid>,
     pub lease_id: Option<Uuid>,
     pub lease_until: Option<u64>,
-    pub actor_id: Option<String>,
+    #[serde(alias = "actor_id")]
+    pub actr_id: Option<String>,
     pub realm: Option<String>,
     pub revision: u64,
     pub deployment: Option<Deployment>,
@@ -777,7 +778,7 @@ impl Store {
             let mut service = load_service(tx, id)?;
             ensure!(
                 service.application.is_some()
-                    && service.actor_id.is_none()
+                    && service.actr_id.is_none()
                     && matches!(
                         service.state.as_str(),
                         "pending" | "blocked" | "failed" | "cancel_failed"
@@ -897,7 +898,7 @@ impl Store {
                 if service.revision != task.revision {
                     continue;
                 }
-                if !enabled && service.actor_id.is_none() && task.action != Action::Delete {
+                if !enabled && service.actr_id.is_none() && task.action != Action::Delete {
                     continue;
                 }
                 if operation.phase != Phase::Running
@@ -1107,7 +1108,7 @@ fn insert_service(tx: &Transaction<'_>, package: Package, name: String) -> Resul
         pool_id: None,
         lease_id: None,
         lease_until: None,
-        actor_id: None,
+        actr_id: None,
         realm: None,
         revision: 0,
         deployment: None,
@@ -1373,7 +1374,7 @@ fn check_dependencies(
             }
             if dependency.state == "running" {
                 let (health, reason, _) = dependency.workload_health(now());
-                match (health, dependency.actor_id) {
+                match (health, dependency.actr_id) {
                     (WorkloadHealth::NotReady, _) => {
                         let detail = format!("Dependency {} is not ready", dependency.name);
                         blocked = Some(match reason {
@@ -1467,24 +1468,24 @@ fn apply_report(tx: &Transaction<'_>, pool: Uuid, report: &Report) -> Result<()>
         && matches!(operation.action, Action::Start | Action::Restart)
     {
         ensure!(
-            report.actor_id.is_some(),
-            "running Service report has no ActorId"
+            report.actr_id.is_some(),
+            "running Service report has no ActrId"
         );
     }
-    if let Some(actor_id) = &report.actor_id {
-        let reported = actr_protocol::ActrId::from_string_repr(actor_id)?;
+    if let Some(actr_id) = &report.actr_id {
+        let reported = actr_protocol::ActrId::from_string_repr(actr_id)?;
         ensure!(
             service.realm.as_deref() == Some(reported.realm.as_str()),
-            "Agent reported an ActorId from another Realm"
+            "Agent reported an ActrId from another Realm"
         );
         ensure!(
             service
-                .actor_id
+                .actr_id
                 .as_ref()
-                .is_none_or(|existing| existing == actor_id),
-            "Agent reported a different ActorId"
+                .is_none_or(|existing| existing == actr_id),
+            "Agent reported a different ActrId"
         );
-        service.actor_id = Some(actor_id.clone());
+        service.actr_id = Some(actr_id.clone());
     }
     ensure!(
         report.detail.len() <= 4096,
@@ -1868,13 +1869,13 @@ mod tests {
             .context("missing provisioning job")
     }
 
-    fn successful_report(task: &Task, actor_id: Option<String>) -> Report {
+    fn successful_report(task: &Task, actr_id: Option<String>) -> Report {
         Report {
             operation_id: task.operation_id,
             service_id: task.service_id,
             revision: task.revision,
             phase: Phase::Succeeded,
-            actor_id,
+            actr_id,
             detail: "completed".into(),
         }
     }
@@ -1910,14 +1911,14 @@ mod tests {
             .poll(pool, "certificate", &capacity, &[], &[], false)?
             .unwrap();
         assert_eq!(task.service_id, upstream);
-        let actor_id = "1.test@example.com".to_owned();
+        let actr_id = "1.test@example.com".to_owned();
         let ready = WorkloadObservation {
             service_id: upstream,
             revision: task.revision,
             health: WorkloadHealth::Ready,
             reason: None,
         };
-        let report = successful_report(&task, Some(actor_id.clone()));
+        let report = successful_report(&task, Some(actr_id.clone()));
         assert!(
             store
                 .poll(pool, "certificate", &capacity, &[report], &[ready], false)?
@@ -1925,7 +1926,7 @@ mod tests {
         );
         assert_eq!(
             store.dependency_bindings(&child)?.unwrap()["index"].target,
-            actor_id
+            actr_id
         );
         store.provisioned(
             child.clone(),
@@ -1937,7 +1938,7 @@ mod tests {
             .unwrap();
         assert_eq!(task.operation_id, child.id);
         assert_eq!(task.service_id, downstream);
-        assert_eq!(task.deployment.dependencies["index"].target, actor_id);
+        assert_eq!(task.deployment.dependencies["index"].target, actr_id);
         let report = successful_report(&task, Some("2.test@example.com".into()));
         assert!(
             store
@@ -1962,14 +1963,14 @@ mod tests {
         )?;
         let start = poll(&[], &[])?.unwrap();
         assert_eq!(start.service_id, upstream);
-        let actor_id = "1.test@example.com".to_owned();
+        let actr_id = "1.test@example.com".to_owned();
         let ready = WorkloadObservation {
             service_id: upstream,
             revision: start.revision,
             health: WorkloadHealth::Ready,
             reason: None,
         };
-        let start_report = successful_report(&start, Some(actor_id.clone()));
+        let start_report = successful_report(&start, Some(actr_id.clone()));
         assert!(poll(&[start_report], &[])?.is_none());
 
         let child = pending_job(&store, downstream)?;
@@ -2035,7 +2036,7 @@ mod tests {
         assert_eq!(task.operation_id, restart.id);
         assert_eq!(task.action, Action::Restart);
 
-        let restart_report = successful_report(&task, Some(actor_id.clone()));
+        let restart_report = successful_report(&task, Some(actr_id.clone()));
         assert!(poll(&[restart_report], std::slice::from_ref(&ready))?.is_none());
         assert_eq!(store.service(downstream)?.state, "pending");
         let recovered = WorkloadObservation {
@@ -2044,7 +2045,7 @@ mod tests {
         };
         let task = poll(&[], &[recovered])?.unwrap();
         assert_eq!(task.operation_id, child.id);
-        assert_eq!(task.deployment.dependencies["index"].target, actor_id);
+        assert_eq!(task.deployment.dependencies["index"].target, actr_id);
         assert!(store.service(downstream)?.dependency_detail.is_none());
         let report = successful_report(&task, Some("2.test@example.com".into()));
         assert!(poll(&[report], &[])?.is_none());
@@ -2139,7 +2140,7 @@ mod tests {
         assert_eq!(cleanup.action, Action::Delete);
         assert_eq!(cleanup.operation_id, cancellation.id);
         assert_eq!(store.service(upstream)?.pool_id, Some(pool));
-        assert!(store.service(upstream)?.actor_id.is_none());
+        assert!(store.service(upstream)?.actr_id.is_none());
 
         let report = successful_report(&cleanup, None);
         assert!(

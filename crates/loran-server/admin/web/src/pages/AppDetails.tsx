@@ -176,7 +176,7 @@ function DetailsPage({ id }: { id: string }) {
     managedServices.some((service) => service.profile_sequence === profile.sequence
       && service.service_type === pkg.type && service.service_digest === pkg.sha256)));
   const canOpenManaged = active && matchesDeployment && managedServices.every((service) =>
-    service.state === "running" && service.pool_online && service.health === "ready" && service.actor_id);
+    service.state === "running" && service.pool_online && service.health === "ready" && service.actr_id);
   function cancelService(service: AspManagedService) {
     const affected = new Set([service.id]);
     let previousSize = 0;
@@ -291,13 +291,13 @@ function DetailsPage({ id }: { id: string }) {
                           Restart Service
                         </button>
                     )}
-                    {data.capabilities.realm_writes_enabled && service.application_managed && !service.actor_id
+                    {data.capabilities.realm_writes_enabled && service.application_managed && !service.actr_id
                       && ["pending", "blocked", "failed", "cancel_failed"].includes(service.state) && (
                         <button className={button} disabled={busy} onClick={() => cancelService(service)}>
                           Cancel Service deployment
                         </button>
                     )}
-                    <code>{service.actor_id ?? service.service_type}</code>
+                    <code>{service.actr_id ?? service.service_type}</code>
                   </li>
                 ))}
               </ul>

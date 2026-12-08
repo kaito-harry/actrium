@@ -9,9 +9,9 @@ use std::{
 };
 
 use actr_service_provider::{
-    catalog::verify_artifact,
+    catalog::{validate_digest, verify_artifact},
     protocol::{
-        Action, Backend, Capacity, Deployment, Enroll, Enrollment, KubernetesCapacity,
+        Action, Artifact, Backend, Capacity, Deployment, Enroll, Enrollment, KubernetesCapacity,
         NodeResources, Phase, Poll, Report, Task, WorkloadHealth, WorkloadObservation,
     },
 };
@@ -64,6 +64,10 @@ enum Mode {
         #[arg(long)]
         ready_file: Option<PathBuf>,
     },
+    ReadId {
+        #[arg(long)]
+        ready_file: PathBuf,
+    },
 }
 
 #[derive(Deserialize)]
@@ -107,6 +111,8 @@ fn systemctl() -> PathBuf {
 struct RuntimeDeployment<T> {
     #[serde(default)]
     workload_revision: Option<u64>,
+    #[serde(default)]
+    operation_id: Option<Uuid>,
     #[serde(flatten)]
     deployment: T,
 }
@@ -114,6 +120,7 @@ struct RuntimeDeployment<T> {
 fn runtime_deployment(task: &Task) -> RuntimeDeployment<&Deployment> {
     RuntimeDeployment {
         workload_revision: Some(task.revision),
+        operation_id: Some(task.operation_id),
         deployment: &task.deployment,
     }
 }
@@ -269,7 +276,11 @@ async fn main() -> Result<()> {
             let path = ready_file
                 .or_else(|| state.map(|state| state.join("ready-actor")))
                 .context("readiness requires a state directory or ready file")?;
-            read_actor_id(&path).map(|_| ())
+            read_actr_id(&path).map(|_| ())
+        }
+        Mode::ReadId { ready_file } => {
+            println!("{}", read_actr_id(&ready_file)?);
+            Ok(())
         }
     }
 }
@@ -669,10 +680,51 @@ fn observe_pod(pod: &Value) -> Option<WorkloadObservation> {
     })
 }
 
-fn vm_ready_status(status: &str) -> Option<(u64, &str)> {
-    let (revision, actor) = status.strip_prefix("ASP_ACTOR_READY ")?.split_once(' ')?;
-    actr_protocol::ActrId::from_string_repr(actor).ok()?;
-    Some((revision.parse().ok()?, actor))
+fn ready_pod_identity(
+    pod: &Value,
+    service_id: Uuid,
+    revision: u64,
+    operation_id: Uuid,
+) -> Result<(String, String, u64)> {
+    let observation = observe_pod(pod).context("invalid managed Pod")?;
+    ensure!(
+        observation.service_id == service_id
+            && observation.revision == revision
+            && observation.health == WorkloadHealth::Ready,
+        "Pod is not ready for this deployment revision"
+    );
+    ensure!(
+        pod["metadata"]["annotations"]["actrium.io/asp-operation"] == operation_id.to_string(),
+        "Pod belongs to a different deployment operation"
+    );
+    let container = pod["status"]["containerStatuses"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == "workload"))
+        .context("missing workload container status")?;
+    ensure!(
+        container["ready"] == true && container["state"]["running"].is_object(),
+        "workload container is not running and ready"
+    );
+    Ok((
+        pod["metadata"]["uid"]
+            .as_str()
+            .context("Pod has no UID")?
+            .into(),
+        container["containerID"]
+            .as_str()
+            .context("container has no ID")?
+            .into(),
+        container["restartCount"]
+            .as_u64()
+            .context("container has no restart count")?,
+    ))
+}
+
+fn vm_ready_status(status: &str) -> Option<(u64, Uuid)> {
+    let (revision, operation) = status
+        .strip_prefix("ASP_WORKLOAD_READY ")?
+        .split_once(' ')?;
+    Some((revision.parse().ok()?, operation.parse().ok()?))
 }
 
 fn observe_vm_unit(unit: &str, state: &Path) -> Option<WorkloadObservation> {
@@ -755,10 +807,10 @@ async fn execute(config: &Config, task: &Task) -> Result<Report> {
         Backend::Vm => vm(config, task).await,
         Backend::Kubernetes => kubernetes(config, task).await,
     };
-    let (phase, actor_id, detail) = match result {
-        Ok(actor_id) => (
+    let (phase, actr_id, detail) = match result {
+        Ok(actr_id) => (
             Phase::Succeeded,
-            actor_id,
+            actr_id,
             format!("{:?} completed", task.action),
         ),
         Err(error) => (Phase::Failed, None, format!("{error:#}")),
@@ -768,7 +820,7 @@ async fn execute(config: &Config, task: &Task) -> Result<Report> {
         service_id: task.service_id,
         revision: task.revision,
         phase,
-        actor_id,
+        actr_id,
         detail,
     };
     private_write(
@@ -821,7 +873,7 @@ async fn command_with_timeout(
     Ok(output.stdout)
 }
 
-fn read_actor_id(path: &Path) -> Result<String> {
+fn read_actr_id(path: &Path) -> Result<String> {
     let actor = fs::read_to_string(path)?;
     actr_protocol::ActrId::from_string_repr(actor.trim())?;
     Ok(actor.trim().into())
@@ -846,7 +898,7 @@ async fn vm_unit_properties(config: &Config, unit: &str) -> Result<String> {
             "--system",
             "show",
             "--all",
-            "--property=ActiveState,StatusText",
+            "--property=ActiveState,SubState,MainPID,StatusText",
             unit,
         ],
         None,
@@ -915,15 +967,38 @@ async fn vm(config: &Config, task: &Task) -> Result<Option<String>> {
             }
             control_vm_workload("start", task.service_id, VM_START_TIMEOUT).await?;
             let status = vm_unit_properties(config, &unit).await?;
-            let (revision, actor) = status
+            let (revision, operation) = status
                 .lines()
                 .find_map(|line| line.strip_prefix("StatusText=").and_then(vm_ready_status))
-                .context("VM Workload did not report its revision and ActorId")?;
+                .context("VM Workload did not report its deployment identity")?;
             ensure!(
-                revision == task.revision,
-                "VM Workload reported a different deployment revision"
+                revision == task.revision && operation == task.operation_id,
+                "VM Workload reported a different deployment operation"
             );
-            Ok(Some(actor.into()))
+            ensure!(
+                status.lines().any(|line| line == "ActiveState=active")
+                    && status.lines().any(|line| line == "SubState=running"),
+                "VM Workload is not running"
+            );
+            let bytes = command_with_timeout(
+                Path::new("/usr/bin/sudo"),
+                &[
+                    "-n",
+                    VM_WORKLOAD_CONTROL,
+                    "read-ready",
+                    &task.service_id.to_string(),
+                ],
+                None,
+                COMMAND_TIMEOUT,
+            )
+            .await?;
+            let actr_id = String::from_utf8(bytes)?.trim().to_owned();
+            actr_protocol::ActrId::from_string_repr(&actr_id)?;
+            ensure!(
+                vm_unit_properties(config, &unit).await? == status,
+                "VM Workload changed while reading readiness"
+            );
+            Ok(Some(actr_id))
         }
         Action::Stop | Action::Delete => {
             control_vm_workload("stop", task.service_id, COMMAND_TIMEOUT).await?;
@@ -945,7 +1020,7 @@ async fn vm(config: &Config, task: &Task) -> Result<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn notify_systemd_ready(actor_id: &str, revision: Option<u64>) -> Result<()> {
+fn notify_systemd_ready(revision: Option<u64>, operation_id: Option<Uuid>) -> Result<()> {
     use std::{
         os::linux::net::SocketAddrExt,
         os::unix::{
@@ -960,21 +1035,19 @@ fn notify_systemd_ready(actor_id: &str, revision: Option<u64>) -> Result<()> {
         Some(name) => SocketAddr::from_abstract_name(name)?,
         None => SocketAddr::from_pathname(Path::new(&address))?,
     };
-    ensure!(
-        !actor_id.chars().any(char::is_control),
-        "invalid ActorId for systemd status"
-    );
     let socket = UnixDatagram::unbound()?;
-    let status = match revision {
-        Some(revision) => format!("READY=1\nSTATUS=ASP_ACTOR_READY {revision} {actor_id}"),
-        None => format!("READY=1\nSTATUS=ASP_ACTOR_READY {actor_id}"),
+    let status = match (revision, operation_id) {
+        (Some(revision), Some(operation)) => {
+            format!("READY=1\nSTATUS=ASP_WORKLOAD_READY {revision} {operation}")
+        }
+        _ => "READY=1".into(),
     };
     socket.send_to_addr(status.as_bytes(), &addr)?;
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn notify_systemd_ready(_actor_id: &str, _revision: Option<u64>) -> Result<()> {
+fn notify_systemd_ready(_revision: Option<u64>, _operation_id: Option<Uuid>) -> Result<()> {
     Err(anyhow!("systemd readiness requires Linux"))
 }
 
@@ -1223,7 +1296,7 @@ async fn kubernetes(config: &Config, task: &Task) -> Result<Option<String>> {
     {"apiVersion":"v1","kind":"Secret","metadata":{"name":name,"labels":labels},"stringData":configuration},
     {"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":name,"labels":labels},"spec":{
         "replicas":1,"serviceName":name,"selector":{"matchLabels":labels},"template":{
-            "metadata":{"labels":labels,"annotations":{"actrium.io/restart":generation,"actrium.io/asp-revision":task.revision.to_string()}},
+            "metadata":{"labels":labels,"annotations":{"actrium.io/restart":generation,"actrium.io/asp-revision":task.revision.to_string(),"actrium.io/asp-operation":task.operation_id.to_string()}},
             "spec": pod_spec
         }}}]});
     kube(
@@ -1249,19 +1322,35 @@ async fn kubernetes(config: &Config, task: &Task) -> Result<Option<String>> {
         rollout + Duration::from_secs(30),
     )
     .await?;
-    let logs = kube(
+    let before = kube_get(config, "pod", &pod)
+        .await?
+        .context("running Pod is missing")?;
+    let identity = ready_pod_identity(&before, task.service_id, task.revision, task.operation_id)?;
+    let bytes = kube(
         config,
-        &["logs", &pod, "-c", "workload", "--tail=300"],
+        &[
+            "exec",
+            &pod,
+            "-c",
+            "workload",
+            "--",
+            "/usr/local/bin/asp-agent",
+            "read-id",
+            "--ready-file",
+            "/tmp/asp-ready-actor",
+        ],
         None,
     )
     .await?;
-    let actor = String::from_utf8(logs)?
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("ASP_ACTOR_READY "))
-        .map(str::to_owned)
-        .context("workload did not report its ActorId")?;
+    let actor = String::from_utf8(bytes)?.trim().to_owned();
     actr_protocol::ActrId::from_string_repr(&actor)?;
+    let after = kube_get(config, "pod", &pod)
+        .await?
+        .context("running Pod disappeared")?;
+    ensure!(
+        ready_pod_identity(&after, task.service_id, task.revision, task.operation_id)? == identity,
+        "Pod changed while reading readiness"
+    );
     let claim = kube_get(config, "pvc", &name)
         .await?
         .context("running workload has no PVC")?;
@@ -1293,6 +1382,8 @@ async fn download(
     path: &Path,
     limit: u64,
     timeout: Duration,
+    artifact: &Artifact,
+    profile: &str,
 ) -> Result<()> {
     let url = Url::parse(href)?;
     ensure!(
@@ -1315,8 +1406,36 @@ async fn download(
         file.write_all(&chunk).await?;
     }
     file.sync_all().await?;
+    drop(file);
+    verify_artifact(staged.path(), artifact, Some(profile))
+        .context("downloaded Service package failed verification")?;
     staged.persist(path)?;
     Ok(())
+}
+
+async fn cache_package(
+    client: &Client,
+    state: &Path,
+    href: &str,
+    artifact: &Artifact,
+    profile: &str,
+    limit: u64,
+    timeout: Duration,
+) -> Result<PathBuf> {
+    validate_digest(&artifact.sha256)?;
+    let directory = state.join("packages");
+    fs::create_dir_all(&directory)?;
+    let target = directory.join(format!("{}.actr", artifact.sha256));
+    if verify_artifact(&target, artifact, Some(profile)).is_ok() {
+        return Ok(target);
+    }
+    let legacy = state.join("echo.actr");
+    if verify_artifact(&legacy, artifact, Some(profile)).is_ok() {
+        fs::rename(&legacy, &target).context("migrate the verified Service package")?;
+        return Ok(target);
+    }
+    download(client, href, &target, limit, timeout, artifact, profile).await?;
+    Ok(target)
 }
 
 fn oci_configuration(
@@ -1339,6 +1458,7 @@ async fn workload(
 ) -> Result<()> {
     let RuntimeDeployment {
         workload_revision,
+        operation_id,
         mut deployment,
     } = runtime_deployment;
     let mut acl = None;
@@ -1431,34 +1551,28 @@ async fn workload(
         fs::remove_file(&ready)?;
     }
     let client = https(None, None)?;
-    let package_path = state.join("echo.actr");
     let limit = actr_pack::DEFAULT_MAX_VERIFIED_ENTRY_BYTES as u64;
     let (service_limit, download_timeout) = if deployment.package.profile == "actr.container/1" {
         (deployment.storage_bytes, OCI_DOWNLOAD_TIMEOUT)
     } else {
         (limit, Duration::from_secs(30))
     };
-    if !package_path.exists() {
-        download(
-            &client,
-            &deployment.service_href,
-            &package_path,
-            service_limit,
-            download_timeout,
-        )
-        .await?;
-    }
-    verify_artifact(
-        &package_path,
+    let package_path = cache_package(
+        &client,
+        state,
+        &deployment.service_href,
         &deployment.package.service,
-        Some(&deployment.package.profile),
-    )?;
+        &deployment.package.profile,
+        service_limit,
+        download_timeout,
+    )
+    .await?;
     let (stun, turn): (Vec<_>, Vec<_>) = deployment
         .ice_urls
         .iter()
         .partition(|url| url.starts_with("stun"));
     let mut config = json!({
-        "edition":1, "package":{"path":"echo.actr"},
+        "edition":1, "package":{"path":package_path.strip_prefix(state)?},
         "deployment":{"realm":deployment.realm},
         "issuer_endpoint":{"url":deployment.issuer}, "signaling":{"url":deployment.signaling},
         "webrtc":{"stun_urls":stun,"turn_urls":turn},
@@ -1547,11 +1661,10 @@ async fn workload(
     };
     let start = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(actor_id) = read_actor_id(&ready) {
+        if read_actr_id(&ready).is_ok() {
             if systemd_notify {
-                notify_systemd_ready(&actor_id, workload_revision)?;
+                notify_systemd_ready(workload_revision, operation_id)?;
             }
-            println!("ASP_ACTOR_READY {actor_id}");
             break;
         }
         if let Some(status) = child.try_wait()? {
@@ -1592,6 +1705,254 @@ async fn workload(
 mod tests {
     use super::*;
 
+    fn native_package(version: &str) -> (Vec<u8>, Artifact) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+        let mut manifest = actr_pack::ActrPackageManifest::from_toml(include_str!(
+            "../../../actr-pack/tests/fixtures/registration-v2.toml"
+        ))
+        .unwrap();
+        manifest.actr.version = version.into();
+        manifest.workload.profile = "actr.native/1".into();
+        manifest.workload.entry = "workload/echo.so".into();
+        manifest.files[0].path = manifest.workload.entry.clone();
+        manifest.files[0].media_type = "application/octet-stream".into();
+        let bytes = actr_pack::pack_actr_package(&actr_pack::ActrPackOptions {
+            manifest,
+            payloads: [("workload/echo.so".into(), b"native fixture".to_vec())].into(),
+            signing_key: key.clone(),
+        })
+        .unwrap();
+        let public_key = key.verifying_key().to_bytes();
+        let artifact = Artifact {
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            actor_type: format!("v2-publisher.example/echo@{version}"),
+            public_key: STANDARD.encode(public_key),
+            key_id: actr_pack::compute_key_id(&public_key),
+        };
+        (bytes, artifact)
+    }
+
+    async fn package_server(
+        bytes: Vec<u8>,
+        declared_length: usize,
+    ) -> (Client, String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let certificate = cert.pem();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key.into())
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(socket)
+                .await
+                .unwrap();
+            let mut request = [0u8; 2048];
+            stream.read(&mut request).await.unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                declared_length
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let client = Client::builder()
+            .use_rustls_tls()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap())
+            .build()
+            .unwrap();
+        (
+            client,
+            format!("https://localhost:{}/package", address.port()),
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn corrupt_cache_is_replaced_only_after_verified_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_bytes, old) = native_package("1.0.0");
+        let (bytes, artifact) = native_package("1.0.1");
+        let cache = dir.path().join("packages");
+        fs::create_dir(&cache).unwrap();
+        let old_path = cache.join(format!("{}.actr", old.sha256));
+        let target = cache.join(format!("{}.actr", artifact.sha256));
+        fs::write(&old_path, &old_bytes).unwrap();
+        fs::write(&target, b"damaged").unwrap();
+
+        let (client, url, server) = package_server(old_bytes.clone(), old_bytes.len()).await;
+        assert!(
+            cache_package(
+                &client,
+                dir.path(),
+                &url,
+                &artifact,
+                "actr.native/1",
+                1024 * 1024,
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        server.await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"damaged");
+        assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
+
+        let (client, url, server) =
+            package_server(bytes[..bytes.len() / 2].to_vec(), bytes.len()).await;
+        assert!(
+            cache_package(
+                &client,
+                dir.path(),
+                &url,
+                &artifact,
+                "actr.native/1",
+                1024 * 1024,
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err()
+        );
+        server.await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"damaged");
+
+        let (client, url, server) = package_server(bytes.clone(), bytes.len()).await;
+        let result = cache_package(
+            &client,
+            dir.path(),
+            &url,
+            &artifact,
+            "actr.native/1",
+            1024 * 1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result, target);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(fs::read(old_path).unwrap(), old_bytes);
+
+        let reused = cache_package(
+            &client,
+            dir.path(),
+            "http://invalid",
+            &artifact,
+            "actr.native/1",
+            1024 * 1024,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused, target);
+    }
+
+    #[tokio::test]
+    async fn verified_legacy_package_is_migrated_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bytes, artifact) = native_package("1.0.0");
+        fs::write(dir.path().join("echo.actr"), &bytes).unwrap();
+        let client = Client::new();
+        let target = cache_package(
+            &client,
+            dir.path(),
+            "http://invalid",
+            &artifact,
+            "actr.native/1",
+            1024 * 1024,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            target,
+            dir.path()
+                .join("packages")
+                .join(format!("{}.actr", artifact.sha256))
+        );
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert!(!dir.path().join("echo.actr").exists());
+    }
+
+    #[tokio::test]
+    async fn damaged_or_old_packages_are_not_used_after_download_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_bytes, old) = native_package("1.0.0");
+        let (_, current) = native_package("1.0.1");
+        let cache = dir.path().join("packages");
+        fs::create_dir(&cache).unwrap();
+        let old_path = cache.join(format!("{}.actr", old.sha256));
+        let target = cache.join(format!("{}.actr", current.sha256));
+        fs::write(&old_path, &old_bytes).unwrap();
+        fs::write(&target, b"damaged").unwrap();
+        let error = cache_package(
+            &Client::new(),
+            dir.path(),
+            "http://invalid",
+            &current,
+            "actr.native/1",
+            1024 * 1024,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(error.is_err());
+        assert_eq!(fs::read(old_path).unwrap(), old_bytes);
+        assert_eq!(fs::read(target).unwrap(), b"damaged");
+    }
+
+    #[tokio::test]
+    async fn cached_package_must_match_profile_and_safe_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bytes, mut artifact) = native_package("1.0.0");
+        let cache = dir.path().join("packages");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join(format!("{}.actr", artifact.sha256)), bytes).unwrap();
+        let client = Client::new();
+        assert!(
+            cache_package(
+                &client,
+                dir.path(),
+                "http://invalid",
+                &artifact,
+                "actr.component/1",
+                1024 * 1024,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+        );
+        artifact.sha256 = "../escape".into();
+        assert!(
+            cache_package(
+                &client,
+                dir.path(),
+                "http://invalid",
+                &artifact,
+                "actr.native/1",
+                1024 * 1024,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+        );
+    }
+
     #[test]
     fn pod_crash_or_termination_revokes_workload_readiness() {
         let id = Uuid::new_v4();
@@ -1621,11 +1982,40 @@ mod tests {
     }
 
     #[test]
+    fn pod_identity_requires_current_operation_and_running_container() {
+        let service = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let mut pod = json!({
+            "metadata": {
+                "uid": "pod-uid",
+                "name": format!("asp-{}-0", service.simple()),
+                "labels": {"actrium.io/asp-service": service.to_string()},
+                "annotations": {"actrium.io/asp-revision": "7", "actrium.io/asp-operation": operation.to_string()}
+            },
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{"name": "workload", "ready": true, "containerID": "container-1", "restartCount": 0, "state": {"running": {}}}]
+            }
+        });
+        let identity = ready_pod_identity(&pod, service, 7, operation).unwrap();
+        assert!(ready_pod_identity(&pod, service, 8, operation).is_err());
+        assert!(ready_pod_identity(&pod, service, 7, Uuid::new_v4()).is_err());
+        pod["status"]["containerStatuses"][0]["restartCount"] = json!(1);
+        assert_ne!(
+            ready_pod_identity(&pod, service, 7, operation).unwrap(),
+            identity
+        );
+        pod["status"]["containerStatuses"][0]["ready"] = json!(false);
+        assert!(ready_pod_identity(&pod, service, 7, operation).is_err());
+    }
+
+    #[test]
     fn systemd_restart_does_not_reuse_stale_ready_status() {
         let state = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
+        let operation = Uuid::new_v4();
         let unit = format!(
-            "Id=asp-workload@{id}.service\nMainPID=42\nStatusText=ASP_ACTOR_READY 3 1.test@example.com"
+            "Id=asp-workload@{id}.service\nMainPID=42\nStatusText=ASP_WORKLOAD_READY 3 {operation}"
         );
         let restarting = format!("{unit}\nActiveState=activating\nSubState=auto-restart");
         assert_eq!(

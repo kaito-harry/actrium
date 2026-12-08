@@ -400,7 +400,7 @@ function serviceDetails(service) {
       ["Service ID", service.id], ["Actor type", service.package.service.actor_type], ["Profile", profile(service.package.profile)],
       ["Publisher", service.package.publisher_id ? publisherName(service.package.publisher_id) : "Built-in catalog"],
       ["Front", service.package.front?.actor_type],
-      ["Resource pool", poolName(service.pool_id)], ["Actor ID", service.actor_id], ["Realm address", address],
+      ["Resource pool", poolName(service.pool_id)], ["Actr ID", service.actr_id], ["Realm address", address],
     ]),
   ];
   contents[0].append(badge(human(service.state), stateTone[service.state]));

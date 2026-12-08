@@ -533,7 +533,7 @@ impl Server {
                     name: service.name,
                     state: service.state,
                     realm: service.realm?,
-                    actor_id: service.actor_id,
+                    actr_id: service.actr_id,
                     pool_online: pools
                         .iter()
                         .any(|pool| Some(pool.id) == service.pool_id && pool.online),
