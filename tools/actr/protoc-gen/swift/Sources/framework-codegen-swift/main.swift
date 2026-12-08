@@ -10,7 +10,7 @@ private enum DispatchRouteCodingKeys: String, CodingKey {
 
 @main
 struct ActrFrameworkGenerator {
-    static let version = "0.11.0"
+    static let version = "0.11.636"
 
     // MARK: - DispatchSpec model
 

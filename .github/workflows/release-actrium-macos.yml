@@ -1,74 +1,19 @@
-name: Release Actrium macOS
+name: Validate PR 636 macOS release
+run-name: Validate PR 636 unsigned macOS release
 
 on:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the DMG. Disable to save it as a workflow artifact.
-        type: boolean
-        default: true
-      tag:
-        description: Existing stable release tag. Leave blank to build a snapshot.
-        type: string
-        default: ""
-      skip_notary:
-        description: Build a Developer ID-signed DMG without notarization.
-        type: boolean
-        default: false
-      unsigned_preview:
-        description: Build without signing. With publish enabled and tag blank, create an unsigned prerelease.
-        type: boolean
-        default: false
 
 permissions:
   contents: write
 
-concurrency:
-  group: actrium-macos-alpha
-  cancel-in-progress: false
-
 jobs:
-  source:
-    name: Resolve the DMG source commit
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      sha: ${{ steps.source.outputs.sha }}
-    steps:
-      - id: source
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          test "$GITHUB_REF" = refs/heads/main
-          if [[ -z "$RELEASE_TAG" ]]; then
-            sha="$GITHUB_SHA"
-          else
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo '::error::Enter a stable release tag in the form vX.Y.Z.'
-              exit 1
-            fi
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
-          fi
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-
-  snapshot:
-    needs: source
+  publish-actrium-macos:
+    name: Publish Actrium macOS DMG
+    if: github.repository == 'kaito-harry/actrium'
     uses: ./.github/workflows/_actrium-macos-release.yml
     with:
-      source_sha: ${{ needs.source.outputs.sha }}
-      tag: ${{ inputs.tag }}
-      publish: ${{ inputs.publish }}
-      signed_dry_run: ${{ !inputs.publish }}
-      skip_notary: ${{ inputs.skip_notary }}
-      unsigned_preview: ${{ inputs.unsigned_preview }}
-    secrets:
-      MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
-      MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
-      MACOS_HOST_PROFILE_BASE64: ${{ secrets.MACOS_HOST_PROFILE_BASE64 }}
-      MACOS_RENDERER_PROFILE_BASE64: ${{ secrets.MACOS_RENDERER_PROFILE_BASE64 }}
-      MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
-      MACOS_NOTARY_APP_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+      tag: v0.11.636
+      source_sha: ${{ github.sha }}
+      publish: true
+      unsigned_release: true

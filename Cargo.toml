@@ -63,7 +63,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.11.636"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -76,22 +76,22 @@ collapsible_else_if = "allow"
 
 [workspace.dependencies]
 # === Internal Dependencies ===
-actr-protocol = { path = "crates/actr-protocol", version = "0.11.0" }
+actr-protocol = { path = "crates/actr-protocol", version = "0.11.636" }
 proto-fingerprint = "0.1.0"
-actr-service-compat = { path = "crates/actr-service-compat", version = "0.11.0" }
-actr-config = { path = "crates/actr-config", version = "0.11.0" }
-actr-framework = { path = "crates/actr-framework", version = "0.11.0" }
-actr-framework-protoc-codegen = { path = "tools/actr/protoc-gen/rust", version = "0.11.0" }
-actr-runtime = { path = "crates/actr-runtime", version = "0.11.0" }
-actr-runtime-mailbox = { path = "crates/actr-runtime-mailbox", version = "0.11.0" }
-actr-hyper = { path = "crates/actr-hyper", version = "0.11.0" }
-actr-platform-traits = { path = "crates/actr-platform-traits", version = "0.11.0" }
-actr-platform-native = { path = "crates/actr-platform-native", version = "0.11.0" }
-actr-pack = { path = "crates/actr-pack", version = "0.11.0" }
-actr-hlc = { path = "crates/actr-hlc", version = "0.11.0" }
-actr-mock-loran = { path = "crates/actr-mock-loran", version = "0.11.0" }
-actrium-core = { path = "crates/actrium-core", version = "0.11.0" }
-actrium-runtime = { path = "crates/actrium-runtime", version = "0.11.0" }
+actr-service-compat = { path = "crates/actr-service-compat", version = "0.11.636" }
+actr-config = { path = "crates/actr-config", version = "0.11.636" }
+actr-framework = { path = "crates/actr-framework", version = "0.11.636" }
+actr-framework-protoc-codegen = { path = "tools/actr/protoc-gen/rust", version = "0.11.636" }
+actr-runtime = { path = "crates/actr-runtime", version = "0.11.636" }
+actr-runtime-mailbox = { path = "crates/actr-runtime-mailbox", version = "0.11.636" }
+actr-hyper = { path = "crates/actr-hyper", version = "0.11.636" }
+actr-platform-traits = { path = "crates/actr-platform-traits", version = "0.11.636" }
+actr-platform-native = { path = "crates/actr-platform-native", version = "0.11.636" }
+actr-pack = { path = "crates/actr-pack", version = "0.11.636" }
+actr-hlc = { path = "crates/actr-hlc", version = "0.11.636" }
+actr-mock-loran = { path = "crates/actr-mock-loran", version = "0.11.636" }
+actrium-core = { path = "crates/actrium-core", version = "0.11.636" }
+actrium-runtime = { path = "crates/actrium-runtime", version = "0.11.636" }
 
 # === Async Runtime ===
 tokio = { version = "1.48", features = ["full"] }
