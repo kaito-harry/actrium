@@ -1,19 +1,78 @@
-name: Validate PR 636 macOS release
-run-name: Validate PR 636 unsigned macOS release
-
-on:
-  workflow_dispatch:
-
+name: Reproduce attachment cache with the published unsigned DMG
+run-name: Reproduce attachment cache with fork release v0.11.636
+on: workflow_dispatch
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  publish-actrium-macos:
-    name: Publish Actrium macOS DMG
+  reproduce:
     if: github.repository == 'kaito-harry/actrium'
-    uses: ./.github/workflows/_actrium-macos-release.yml
-    with:
-      tag: v0.11.636
-      source_sha: ${{ github.sha }}
-      publish: true
-      unsigned_release: true
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Run the released Host and inspect the actual Renderer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/actrium-unsigned-repro"
+          mkdir -p "$work/mount"
+          cd "$work"
+          dmg=Actrium_v0.11.636_macos-arm64_unsigned.dmg
+          gh release download v0.11.636 --repo "$GITHUB_REPOSITORY" --pattern "$dmg" --pattern "$dmg.sha256"
+          shasum -a 256 -c "$dmg.sha256" | tee checksum.log
+          printf 'b71f3b9501c313538f7e3ac887a8cc40ea99e9c2bc473a1821684f7b76a719aa  %s\n' "$dmg" | shasum -a 256 -c -
+          sw_vers | tee os.log
+          hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$dmg"
+          host_pid=
+          cleanup() {
+            if [[ -n "$host_pid" ]]; then
+              pkill -TERM -P "$host_pid" || true
+              kill -TERM "$host_pid" 2>/dev/null || true
+              wait "$host_pid" || true
+            fi
+            hdiutil detach "$work/mount" || true
+          }
+          trap cleanup EXIT
+          host="$work/mount/Actrium.app"
+          renderer="$host/Contents/Helpers/ActriumRenderer.app"
+          for role in host renderer; do
+            bundle="$host"
+            if [[ "$role" == renderer ]]; then bundle="$renderer"; fi
+            codesign -dv --verbose=4 "$bundle" > "$role.signing.log" 2>&1 || true
+            codesign -d --entitlements - --xml "$bundle" > "$role.entitlements.plist" 2> "$role.entitlements.log" || true
+            grep -E '^(Identifier=|Signature=|TeamIdentifier=)' "$role.signing.log" || true
+            if grep -q 'com.apple.security.application-groups' "$role.entitlements.plist"; then
+              echo "::error::Unexpected App Group entitlement in $role"
+              exit 1
+            fi
+            echo "$role: App Group entitlement absent"
+          done
+          "$host/Contents/MacOS/Actrium" > host-runtime.log 2>&1 &
+          host_pid=$!
+          for attempt in $(seq 1 45); do
+            ps -ww -axo ppid=,pid=,command= | awk -v host_pid="$host_pid" '$1==host_pid && /ActriumRenderer/ { print }' > renderer-process.log
+            if [[ -s renderer-process.log ]]; then break; fi
+            if ! kill -0 "$host_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat renderer-process.log
+          if ! test -s renderer-process.log; then
+            tail -60 host-runtime.log
+            echo "::error::The released Host did not start a Renderer"
+            exit 1
+          fi
+          if grep -q -- '--attachment-cache-directory' renderer-process.log; then
+            echo "::error::The released Host provided an attachment cache directory"
+            exit 1
+          fi
+          echo "The released Host started a real Renderer without --attachment-cache-directory."
+          grep -E 'Could not prepare the Host attachment cache|Renderer ready' host-runtime.log || true
+      - name: Save reproduction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-dmg-attachment-repro
+          path: |
+            ${{ runner.temp }}/actrium-unsigned-repro/*.log
+            ${{ runner.temp }}/actrium-unsigned-repro/*.plist
