@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "actr-framework"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "actr-framework-protoc-codegen"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "actr-framework",
  "actr-protocol",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "actr-protocol"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "base64",
