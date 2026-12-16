@@ -18,8 +18,6 @@ pub enum Capability {
     Broker,
     Workload,
     ManagedRelay,
-    /// Verify and select a runtime without release signing or other administration.
-    RuntimeManager,
     Operator,
 }
 

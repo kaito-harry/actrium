@@ -1,5 +1,18 @@
 //! ASP enrollment, deployment and reconciliation shared by VM compositions.
 mod vm_control;
+mod vm_packages;
+
+/// Fetch the signed Service selected by an authenticated VM deployment.
+/// The host independently supplies the trusted package origin and CA. A
+/// successful transfer grants no permission to execute the archive.
+pub async fn fetch_vm_package(
+    deployment: &asp_protocol::Deployment,
+    package_origin: &str,
+    ca: &std::path::Path,
+    destination: &std::path::Path,
+) -> anyhow::Result<()> {
+    vm_packages::fetch(deployment, package_origin, ca, destination).await
+}
 pub use vm_control::{VmControl, VmRequest};
 
 use std::{
@@ -177,8 +190,34 @@ struct Deletion {
     claim_uid: Option<String>,
 }
 
+impl Config {
+    fn observed_storage(&self) -> u64 {
+        let ceiling = self.capacity.storage_bytes;
+        self.vm_control
+            .as_deref()
+            .and_then(VmControl::storage_bytes)
+            .map_or(ceiling, |bytes| ceiling.min(bytes))
+    }
+
+    fn enrollment_capacity(&self) -> Capacity {
+        let mut observed = self.capacity.clone();
+        observed.storage_bytes = self.observed_storage();
+        observed
+    }
+
+    fn check_vm_storage(&self, task: &Task) -> Result<()> {
+        if self.vm_control.is_some() {
+            ensure!(
+                (1..=self.observed_storage()).contains(&task.deployment.storage_bytes),
+                "insufficient VM storage for deployment"
+            );
+        }
+        Ok(())
+    }
+}
+
 async fn capacity(config: &Config) -> Result<Capacity> {
-    let mut capacity = config.capacity.clone();
+    let mut capacity = config.enrollment_capacity();
     if matches!(capacity.backend, Backend::Vm | Backend::Macos) {
         if let Ok(cpus) = std::thread::available_parallelism() {
             capacity.cpu_millis = capacity.cpu_millis.min(cpus.get() as u64 * 1000);
@@ -579,7 +618,7 @@ async fn enroll(config: &Config, private_key: &str, pool_id: Option<Uuid>) -> Re
             .json(&Enroll {
                 invitation,
                 csr: agent_csr(private_key)?,
-                capacity: config.capacity.clone(),
+                capacity: config.enrollment_capacity(),
                 pool_id,
             })
             .send()
@@ -772,7 +811,7 @@ async fn run(config: Config) -> Result<()> {
             Ok(capacity) => capacity,
             Err(error) => {
                 tracing::warn!(%error, "could not observe pool capacity");
-                let mut capacity = config.capacity.clone();
+                let mut capacity = config.enrollment_capacity();
                 capacity.cpu_millis = 0;
                 capacity.memory_bytes = 0;
                 capacity
@@ -843,8 +882,10 @@ async fn run(config: Config) -> Result<()> {
                 tokio::select! {
                     result = &mut work => break result?,
                     _ = tokio::time::sleep(Duration::from_secs(25)) => {
+                        let mut current = capacity.clone();
+                        current.storage_bytes = config.observed_storage();
                         let heartbeat = client.post(endpoint.clone()).json(&Poll {
-                            capacity: capacity.clone(), reports: Vec::new(),
+                            capacity: current, reports: Vec::new(),
                             observations: fresh_observations(&mut observations, &mut completed_starts), busy: true,
                             managed_service_invite_v1: true,
                         }).send();
@@ -1467,6 +1508,8 @@ async fn vm(config: &Config, task: &Task) -> Result<Option<String>> {
         .join(task.service_id.to_string());
     match task.action {
         Action::Start | Action::Restart => {
+            // Refuse unplaceable requests before touching a prior deployment.
+            config.check_vm_storage(task)?;
             ensure!(
                 config
                     .capacity
@@ -1529,6 +1572,8 @@ async fn vm(config: &Config, task: &Task) -> Result<Option<String>> {
                 // An earlier attempt can have timed out while systemd kept starting it.
                 control_vm_workload(config, "stop", task, COMMAND_TIMEOUT).await?;
             }
+            // A mount can disappear during provisioning or a lengthy stop.
+            config.check_vm_storage(task)?;
             if let Err(error) = control_vm_workload(config, "start", task, VM_START_TIMEOUT).await {
                 let _ = control_vm_workload(config, "stop", task, COMMAND_TIMEOUT).await;
                 return Err(error);
@@ -2146,12 +2191,24 @@ async fn download_with_trust(
             &owned_client
         }
     };
-    let mut response = client
+    let response = client
         .get(url)
         .timeout(timeout)
         .send()
         .await?
         .error_for_status()?;
+    let staged = stage_download(response, path, limit).await?;
+    verify_artifact(staged.path(), artifact, Some(profile))
+        .context("downloaded Service package failed verification")?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+async fn stage_download(
+    mut response: reqwest::Response,
+    path: &Path,
+    limit: u64,
+) -> Result<tempfile::NamedTempFile> {
     ensure!(
         response.content_length().is_none_or(|len| len <= limit),
         "package exceeds download limit"
@@ -2161,16 +2218,15 @@ async fn download_with_trust(
     let mut file = tokio::fs::File::from_std(staged.reopen()?);
     let mut total = 0u64;
     while let Some(chunk) = response.chunk().await? {
-        total += chunk.len() as u64;
+        total = total
+            .checked_add(chunk.len() as u64)
+            .context("package size overflow")?;
         ensure!(total <= limit, "package exceeds download limit");
         file.write_all(&chunk).await?;
     }
     file.sync_all().await?;
     drop(file);
-    verify_artifact(staged.path(), artifact, Some(profile))
-        .context("downloaded Service package failed verification")?;
-    staged.persist(path)?;
-    Ok(())
+    Ok(staged)
 }
 
 async fn cache_package_with_trust(
@@ -2546,6 +2602,84 @@ async fn workload(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn vm_storage_is_observed_without_blocking_registration_or_teardown() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Disk(AtomicU64, std::sync::Mutex<Vec<VmRequest>>);
+        impl VmControl for Disk {
+            fn storage_bytes(&self) -> Option<u64> {
+                Some(self.0.load(Ordering::Relaxed))
+            }
+            fn invoke(
+                &self,
+                req: VmRequest,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>>
+            {
+                self.1.lock().unwrap().push(req);
+                Box::pin(std::future::ready(Ok(Vec::new())))
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let mut config: Config = serde_json::from_value(json!({
+            "state": root.path(), "asp_url": "https://asp.example",
+            "ca_certificate": root.path().join("ca.pem"),
+            "capacity": {"backend":"vm", "architecture":"x86_64", "cpu_millis":1000,
+                "profiles":[], "storage_bytes":0, "memory_bytes":1024}
+        }))?;
+        let disk = Arc::new(Disk(AtomicU64::new(0), Default::default()));
+        config.vm_control = Some(disk.clone());
+        let observed = config.enrollment_capacity();
+        assert!(observed.profiles.is_empty());
+        assert_eq!(observed.storage_bytes, 0);
+        assert_eq!(capacity(&config).await?.storage_bytes, 0);
+        config.capacity.storage_bytes = 8192;
+        config.capacity.profiles.push("actr.container/1".into());
+        let mut t: Task = serde_json::from_value(json!({
+            "operation_id":Uuid::new_v4(), "service_id":Uuid::new_v4(),
+            "pool_id":Uuid::new_v4(), "revision":1, "action":"start",
+            "deployment":{
+                "package":{"name":"svc", "profile":"actr.container/1",
+                    "service":{"sha256":"a".repeat(64),"actor_type":"example.org/s@1.0.0",
+                        "public_key":"","key_id":""}},
+                "realm":"fixture@example.org", "issuer":"https://example.org", "ice_urls":[],
+                "signaling":"wss://example.org", "service_href":"https://example.org",
+                "open_join":false, "profile_sequence":1, "cpu_millis":1000,
+                "memory_bytes":1024, "storage_bytes":4096
+            }
+        }))?;
+        for (free, expected) in [(0, 0), (4095, 4095), (4096, 4096), (16384, 8192)] {
+            disk.0.store(free, Ordering::Relaxed);
+            assert_eq!(config.enrollment_capacity().storage_bytes, expected);
+            assert_eq!(capacity(&config).await?.storage_bytes, expected);
+            if expected >= t.deployment.storage_bytes {
+                config.check_vm_storage(&t)?;
+                continue;
+            }
+            for action in [Action::Start, Action::Restart] {
+                t.action = action;
+                let error = vm(&config, &t).await.unwrap_err();
+                assert_eq!(error.to_string(), "insufficient VM storage for deployment");
+            }
+        }
+        assert!(!root.path().join("services").exists());
+        disk.0.store(0, Ordering::Relaxed);
+        for action in [Action::Stop, Action::Delete] {
+            t.action = action;
+            assert!(vm(&config, &t).await?.is_none());
+        }
+        let service = t.service_id;
+        assert_eq!(
+            *disk.1.lock().unwrap(),
+            [
+                VmRequest::Stop { service },
+                VmRequest::Stop { service },
+                VmRequest::Clean { service }
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn host_limits_can_only_reduce_archive_and_unpack_budgets() -> Result<()> {
         use actr_pack::{MAX_ARCHIVE_BYTES, MAX_UNPACKED_BYTES};
@@ -2709,10 +2843,11 @@ mod tests {
         (bytes, artifact)
     }
 
-    async fn package_server(
+    pub(super) async fn tls_package_response(
         bytes: Vec<u8>,
         declared_length: usize,
-    ) -> (Client, String, tokio::task::JoinHandle<()>) {
+        redirect: bool,
+    ) -> (String, String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let rcgen::CertifiedKey { cert, signing_key } =
@@ -2731,31 +2866,55 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(Arc::new(config))
                 .accept(socket)
                 .await
-                .unwrap();
+            else {
+                // A client pinned to a different CA must abort the handshake.
+                return;
+            };
             let mut request = [0u8; 2048];
-            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let len = stream.read(&mut request).await.unwrap();
+            assert!(len > 0);
+            let request = std::str::from_utf8(&request[..len])
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(!request.contains("authorization:") && !request.contains("cookie:"));
+            let status = if redirect {
+                "302 Found\r\nLocation: /other"
+            } else {
+                "200 OK"
+            };
             let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 declared_length
             );
             stream.write_all(headers.as_bytes()).await.unwrap();
-            stream.write_all(&bytes).await.unwrap();
-            stream.shutdown().await.unwrap();
+            // A redirect or excessive Content-Length may close the stream early.
+            if stream.write_all(&bytes).await.is_ok() {
+                let _ = stream.shutdown().await;
+            }
         });
+        (
+            certificate,
+            format!("https://localhost:{}", address.port()),
+            server,
+        )
+    }
+
+    async fn package_server(
+        bytes: Vec<u8>,
+        declared_length: usize,
+    ) -> (Client, String, tokio::task::JoinHandle<()>) {
+        let (certificate, origin, server) =
+            tls_package_response(bytes, declared_length, false).await;
         let client = Client::builder()
             .use_rustls_tls()
             .no_proxy()
             .add_root_certificate(reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap())
             .build()
             .unwrap();
-        (
-            client,
-            format!("https://localhost:{}/package", address.port()),
-            server,
-        )
+        (client, format!("{origin}/package"), server)
     }
 
     #[tokio::test]

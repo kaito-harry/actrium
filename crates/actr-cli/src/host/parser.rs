@@ -29,19 +29,6 @@ fn operation(name: &'static str, names: &[&'static str]) -> Cli {
     )
 }
 
-fn runtime_actions() -> Cli {
-    group("runtime")
-        .subcommand(operation("status", &["ROOT"]))
-        .subcommand(operation("process", &["ROOT", "PID"]))
-        .subcommand(operation("recover", &["ROOT"]))
-        .subcommand(operation(
-            "download",
-            &["ROOT", "ORIGIN", "CA", "DESTINATION"],
-        ))
-        .subcommand(operation("stage", &["ROOT", "BUNDLE"]))
-        .subcommand(operation("activate", &["ROOT", "MANIFEST_SHA256"]))
-}
-
 fn operator_actions() -> [Cli; 8] {
     [
         group("evidence")
@@ -112,9 +99,6 @@ fn grammar(capabilities: &[Capability]) -> Cli {
     if capabilities.contains(&Capability::Operator) {
         confidential = confidential.subcommands(operator_actions());
     }
-    if capabilities.contains(&Capability::RuntimeManager) {
-        confidential = confidential.subcommand(runtime_actions());
-    }
     if confidential.has_subcommands() {
         root = root.subcommand(confidential);
     }
@@ -179,9 +163,6 @@ where
         },
         // The operator never gets a generic external subcommand or an arbitrary
         // command line. Only the explicitly registered operations reach here.
-        ("confidential", "runtime") if capabilities.contains(&Capability::RuntimeManager) => {
-            operator_command(action, args)
-        }
         ("confidential", _) if capabilities.contains(&Capability::Operator) => {
             operator_command(action, args)
         }
@@ -218,7 +199,6 @@ mod tests {
                 "oci managed-relay --directory dir --ipc socket --guest-uid 7 --deployment d",
             ),
             (Operator, "confidential inventory r"),
-            (RuntimeManager, "confidential runtime status r"),
         ];
         for mask in 0..(1 << actions.len()) {
             let caps: Vec<_> = actions
@@ -255,13 +235,6 @@ mod tests {
         assert!(
             leaf.contains("broker") && !leaf.contains("workload") && !leaf.contains("evidence")
         );
-        let manager = help(&[RuntimeManager], "confidential --help");
-        assert!(
-            manager.contains("runtime")
-                && !manager.contains("evidence")
-                && !manager.contains("inventory")
-        );
-        assert!(invoke(&[RuntimeManager], "confidential approve doc key path").is_err());
         let ops = help(&[Operator], "confidential --help");
         assert!(ops.contains("evidence") && !ops.contains("broker") && !ops.contains("workload"));
         assert!(
@@ -328,7 +301,7 @@ mod tests {
 
     #[test]
     fn only_explicit_operator_grammars_forward_the_original_words() {
-        let caps = &[Capability::Operator, Capability::RuntimeManager];
+        let caps = &[Capability::Operator];
         for line in [
             "evidence inspect c r p f",
             "evidence verify c r p f cfg",
@@ -339,12 +312,6 @@ mod tests {
             "check-spool r p",
             "sign-deployment doc k release out",
             "inventory root",
-            "runtime stage root bundle",
-            "runtime status root",
-            "runtime process root 1",
-            "runtime download root origin ca destination",
-            "runtime recover root",
-            "runtime activate root digest",
             "recover root lease",
         ] {
             let words = line.split_whitespace().map(str::to_owned).collect();
@@ -370,6 +337,8 @@ mod tests {
             "confidential inventory r extra",
             "confidential policy --root r",
             "confidential runtime run r",
+            "confidential runtime status r",
+            "confidential runtime stage r b",
             "confidential runtime stage r b e",
             "confidential runtime activate r",
             "confidential runtime download r u c",

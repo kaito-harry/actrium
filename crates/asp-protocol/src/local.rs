@@ -312,8 +312,8 @@ impl<'a> VerifiedRelease<'a> {
         Ok(m)
     }
 
-    /// Resolve expected_href from the authenticated App Profile. It is never
-    /// fetched. This path admits exactly one local package without overrides.
+    /// Match the authenticated App Profile to one digest-addressed Service.
+    /// A fetch still requires a separately provisioned origin and trust anchor.
     pub fn verify_deployment(&self, d: &Deployment, expected_href: &str) -> Result<()> {
         let r = self.0;
         ensure!(
@@ -328,10 +328,14 @@ impl<'a> VerifiedRelease<'a> {
                 && d.workload_config.is_empty(),
             "deployment differs from approved local release"
         );
-        let host = expected_href
+        let digest = &r.package.service.sha256;
+        let reference = expected_href
             .strip_prefix("https://")
-            .and_then(|s| s.strip_suffix(&format!("/packages/{}.actr", r.package.service.sha256)))
-            .context("invalid local package reference")?;
+            .context("HTTPS package reference required")?;
+        let host = reference
+            .strip_suffix(&format!("/packages/{digest}.actr"))
+            .or_else(|| reference.strip_suffix(&format!("/actr/packages/artifact?sha256={digest}")))
+            .context("invalid package reference")?;
         let host = if let Some((domain, port)) = host.split_once(':') {
             let number = port.parse::<u16>()?;
             ensure!(number > 0 && number.to_string() == port, "invalid ASP port");
@@ -650,6 +654,33 @@ mod tests {
                     .insert("extra".into(), f.dependencies["service"].clone());
             }),
         );
+    }
+
+    #[test]
+    fn package_endpoint_is_bound_to_the_selected_digest_and_origin() {
+        let signed = fixture().0.sign(&operator()).unwrap();
+        let authorized = verify(&signed).unwrap();
+        let mut d = deployment(authorized.release());
+        let url = format!(
+            "https://packages.example/actr/packages/artifact?sha256={}",
+            d.package.service.sha256
+        );
+        d.service_href = url.clone();
+        authorized.verify_deployment(&d, &url).unwrap();
+        for wrong in [
+            url.replace("packages.example", "substitute.example"),
+            url.replace("sha256=", "id="),
+            url.replace(&d.package.service.sha256, &"ff".repeat(32)),
+            format!("{url}&duplicate=1"),
+            format!("{url}#fragment"),
+            url.replace("https://", "https://user@"),
+        ] {
+            d.service_href = wrong.clone();
+            assert!(authorized.verify_deployment(&d, &url).is_err());
+            if !wrong.contains("substitute.example") {
+                assert!(authorized.verify_deployment(&d, &wrong).is_err());
+            }
+        }
     }
 
     #[test]
