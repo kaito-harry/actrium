@@ -19,6 +19,7 @@ default = []
 wasm-engine = ["dep:cap-primitives", "dep:libc", "dep:wasmtime", "dep:wasmtime-wasi", "dep:windows-sys"]
 dynclib-engine = ["dep:libloading"]
 oci-engine = ["actr-protocol/oci-ipc", "dep:libc"]
+external-oci = ["oci-engine"]
 opentelemetry = [
   "actr-config/opentelemetry",
   "dep:opentelemetry",

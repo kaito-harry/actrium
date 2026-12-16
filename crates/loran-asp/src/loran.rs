@@ -304,13 +304,21 @@ impl Loran {
                 }
             }
             let key = store.service_key(service.id)?;
-            let package_path = catalog.path(&service.package.service.sha256)?;
-            let package_profile = service.package.profile.clone();
-            let manifest_digest = tokio::task::spawn_blocking(move || {
-                crate::catalog::service_manifest_digest_from_path(&package_path, &package_profile)
-            })
-            .await
-            .context("manifest digest task failed")??;
+            let manifest_digest =
+                if let Some(digest) = store.local_manifest_digest(service, &self.provider)? {
+                    digest
+                } else {
+                    let package_path = catalog.path(&service.package.service.sha256)?;
+                    let package_profile = service.package.profile.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::catalog::service_manifest_digest_from_path(
+                            &package_path,
+                            &package_profile,
+                        )
+                    })
+                    .await
+                    .context("manifest digest task failed")??
+                };
             let response = self
                 .client
                 .post(self.admin_url(&["apps", realm, "managed-service-client"])?)

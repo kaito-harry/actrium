@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::generated::privacy_v1::*;
+pub mod compute;
 mod policy;
 pub use policy::*;
 

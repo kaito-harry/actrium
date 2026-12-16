@@ -336,6 +336,7 @@ dependencies = [
  "hex",
  "memmap2",
  "rand 0.8.8",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_json",

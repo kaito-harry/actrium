@@ -14,3 +14,8 @@ pub(crate) use permissions::https_stream;
 mod streams;
 mod workload;
 pub(crate) use workload::{Admission, OciWorkload, Status};
+
+#[cfg(feature = "external-oci")]
+mod external;
+#[cfg(feature = "external-oci")]
+pub use external::ExternalGuest;

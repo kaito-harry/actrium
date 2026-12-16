@@ -261,6 +261,9 @@ pub use verify::{ChainTrust, PublisherCertCache, RegistryTrust, StaticTrust, Tru
 ))]
 pub mod oci;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod discovery;
+
 // Observability
 #[cfg(not(target_arch = "wasm32"))]
 pub use observability::{ObservabilityGuard, init_observability};
@@ -1692,6 +1695,96 @@ impl Node<Attached> {
         let service_spec = self.derived_service_spec()?;
         self.register_with_inner(issuer_endpoint, service_spec, true, false)
             .await
+    }
+
+    /// Register a linked transport for a Service run by a separate OCI host.
+    /// Authenticate the exact metadata against Hyper's trust provider. The
+    /// external launcher must also check the archive and authorize its devices.
+    /// This API never loads code or changes the trust policy.
+    #[cfg(all(feature = "external-oci", target_os = "linux", target_arch = "x86_64"))]
+    pub async fn with_detached_oci_runtime(
+        mut self,
+        raw: Vec<u8>,
+        signature: Vec<u8>,
+        publisher: [u8; 32],
+        rpc: Vec<u8>,
+    ) -> HyperResult<Self> {
+        use actr_service_compat::{ProtoFile, build_self_contained_service_spec};
+        use sha2::{Digest, Sha256};
+        let bad = || HyperError::InvalidManifest("invalid external OCI runtime metadata".into());
+        if raw.len() > 1024 * 1024 || rpc.len() > 1024 * 1024 {
+            return Err(bad());
+        }
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&publisher).map_err(|_| bad())?;
+        let sig = ed25519_dalek::Signature::from_slice(&signature).map_err(|_| bad())?;
+        key.verify_strict(&raw, &sig).map_err(|_| bad())?;
+        let manifest = actr_pack::ActrPackageManifest::from_toml(
+            std::str::from_utf8(&raw).map_err(|_| bad())?,
+        )
+        .map_err(|_| bad())?;
+        manifest.validate().map_err(|_| bad())?;
+        let metadata = actr_pack::InspectedActrPackage {
+            manifest,
+            manifest_raw: raw,
+            signature_raw: signature,
+        };
+        let verified = self
+            .hyper
+            .config
+            .trust_provider
+            .verify_oci_metadata(&metadata)
+            .await?;
+        if verified.as_bytes() != &publisher {
+            return Err(bad());
+        }
+        let actr_pack::InspectedActrPackage {
+            manifest,
+            manifest_raw: raw,
+            signature_raw: signature,
+        } = metadata;
+        let entry = manifest
+            .rpc_contract()
+            .map_err(|_| bad())?
+            .ok_or_else(bad)?;
+        let a = self.attachment.as_mut().ok_or_else(bad)?;
+        let mut grants = manifest.host.required_capabilities.clone();
+        grants.sort();
+        if a.verified.is_some()
+            || manifest.actr_type() != a.node.config.actr_type().to_string_repr()
+            || !manifest.host.optional_capabilities.is_empty()
+            || key.is_weak()
+            || manifest.workload.profile != "actr.container/1"
+            || manifest.signature.key_id != actr_pack::compute_key_id(&publisher)
+            || grants != ["actr.receive", "fs.data.read-only", "gpu.cuda"]
+            || !manifest.files.iter().any(|e| {
+                e.path == entry
+                    && e.role == "contract"
+                    && e.size == rpc.len() as u64
+                    && e.sha256 == hex::encode(Sha256::digest(&rpc))
+            })
+        {
+            return Err(bad());
+        }
+        let content = String::from_utf8(rpc).map_err(|_| bad())?;
+        actr_service_compat::spec_builder::validate_oci_rpc_routes(&content).map_err(|_| bad())?;
+        a.v2_service_spec = Some(
+            build_self_contained_service_spec(
+                &manifest.actr.name,
+                ProtoFile {
+                    name: entry.rsplit('/').next().unwrap_or(entry).into(),
+                    content,
+                    path: None,
+                },
+            )
+            .map_err(|_| bad())?,
+        );
+        a.verified = Some(VerifiedRuntimePackage {
+            manifest: RuntimePackageManifest::V2(Box::new(manifest)),
+            manifest_raw: raw,
+            sig_raw: signature,
+            signing_public_key: publisher,
+        });
+        Ok(self)
     }
 
     /// Register a packaged workload and reuse its Actr ID after a transport

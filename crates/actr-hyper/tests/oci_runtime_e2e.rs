@@ -911,9 +911,10 @@ async fn reports_guest_oom_during_startup_and_in_flight_rpcs() -> anyhow::Result
                 error.to_string().contains("killed by OOM"),
                 "{phase}: {error:#}"
             );
-            if phase == "handshake" {
-                assert!(fs::read_dir(&host.state_dir)?.next().is_none());
-            }
+            assert!(
+                fs::read_dir(&host.state_dir)?.next().is_none(),
+                "OCI startup left resources after {phase} OOM"
+            );
             continue;
         }
         let actr = actr?;

@@ -124,6 +124,7 @@ dependencies = [
  "flate2",
  "hex",
  "memmap2",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_json",

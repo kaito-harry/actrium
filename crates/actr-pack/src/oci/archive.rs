@@ -1,6 +1,9 @@
 //! File-backed OCI package verification and writing.
 
-use std::collections::BTreeSet;
+pub mod resources;
+pub mod writer;
+
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -16,11 +19,12 @@ use super::{CONTAINER_PROFILE, image, invalid, layout::ImageLayout, require};
 use crate::actr_package::{InspectedActrPackage, read_actr_package_manifest};
 use crate::util::read_zip_entry_bounded;
 use crate::{
-    ActrPackageManifest, PackError, RuntimePackageManifest, ValidatedActrIdentity,
-    VerifiedRuntimePackage, runtime::parse_runtime_manifest,
+    ActrPackageManifest, PackError, PackageFileEntry, RuntimePackageManifest,
+    ValidatedActrIdentity, VerifiedRuntimePackage, runtime::parse_runtime_manifest,
 };
 
 const MAX_MANIFEST: usize = 1024 * 1024;
+const ZIP32_SENTINEL: u64 = u32::MAX as u64;
 const MAX_DIRECTORY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ENTRY_COUNT: u64 = (crate::DEFAULT_MAX_VERIFIED_ENTRIES + 2) as u64;
 const MAX_ENTRY_METADATA: u64 = 4096;
@@ -50,6 +54,40 @@ impl Default for OciLimits {
             unpacked_layer_bytes: crate::MAX_UNPACKED_BYTES,
         }
     }
+}
+
+fn read_metadata(archive: &mut ZipArchive<File>) -> Result<InspectedActrPackage, PackError> {
+    let (manifest, manifest_raw) = read_actr_package_manifest(archive)?;
+    require(
+        manifest.workload.profile == CONTAINER_PROFILE,
+        "expected actr.container/1",
+    )?;
+    let signature_raw = read_zip_entry_bounded(archive, "manifest.sig", 64)?;
+    Ok(InspectedActrPackage {
+        manifest,
+        manifest_raw,
+        signature_raw,
+    })
+}
+
+fn authenticate(
+    archive: &mut ZipArchive<File>,
+    metadata: InspectedActrPackage,
+    key: &VerifyingKey,
+) -> Result<VerifiedRuntimePackage, PackError> {
+    require(!key.is_weak(), "weak OCI signing key")?;
+    metadata.verify_signature(key)?;
+    let manifest = RuntimePackageManifest::V2(Box::new(metadata.manifest));
+    ValidatedActrIdentity::from_actr_type(manifest.actr_type())
+        .map_err(|error| invalid(error.to_string()))?;
+    let RuntimePackageManifest::V2(package) = &manifest;
+    verify_entries(archive, package)?;
+    Ok(VerifiedRuntimePackage {
+        manifest,
+        manifest_raw: metadata.manifest_raw,
+        sig_raw: metadata.signature_raw,
+        signing_public_key: key.to_bytes(),
+    })
 }
 
 pub struct OciArchive {
@@ -82,17 +120,7 @@ impl OciArchive {
         let (digest, _) = hash_and_copy(source, &mut file, limits.archive_bytes)?;
         file.rewind()?;
         let mut archive = open_zip(file)?;
-        let (manifest, manifest_raw) = read_actr_package_manifest(&mut archive)?;
-        require(
-            manifest.workload.profile == CONTAINER_PROFILE,
-            "expected actr.container/1",
-        )?;
-        let signature_raw = read_zip_entry_bounded(&mut archive, "manifest.sig", 64)?;
-        let metadata = InspectedActrPackage {
-            manifest,
-            manifest_raw,
-            signature_raw,
-        };
+        let metadata = read_metadata(&mut archive)?;
         Ok(Self {
             archive,
             metadata,
@@ -116,12 +144,8 @@ impl OciArchive {
         public_key: &VerifyingKey,
         staging_parent: Option<&Path>,
     ) -> Result<VerifiedOciPackage, PackError> {
-        self.metadata.verify_signature(public_key)?;
-        let manifest = RuntimePackageManifest::V2(Box::new(self.metadata.manifest));
-        ValidatedActrIdentity::from_actr_type(manifest.actr_type())
-            .map_err(|error| invalid(error.to_string()))?;
-        let RuntimePackageManifest::V2(package) = &manifest;
-        verify_entries(&mut self.archive, package)?;
+        let verified = authenticate(&mut self.archive, self.metadata, public_key)?;
+        let RuntimePackageManifest::V2(package) = &verified.manifest;
         let staging = match staging_parent {
             Some(parent) => tempfile::tempdir_in(parent)?,
             None => tempfile::tempdir()?,
@@ -129,34 +153,25 @@ impl OciArchive {
 
         let mut remaining = self.limits.archive_bytes;
         for entry in &package.files {
+            remaining = remaining
+                .checked_sub(entry.size)
+                .ok_or_else(|| invalid("OCI payload size limit exceeded"))?;
             let source = self.archive.by_name(&entry.path)?;
-            require(
-                source.size() == entry.size,
-                "signed ZIP entry size mismatch",
-            )?;
-            require(entry.size <= remaining, "OCI payload size limit exceeded")?;
-            let path = staging.path().join(&entry.path);
-            fs::create_dir_all(path.parent().unwrap())?;
-            let output = File::options().create_new(true).write(true).open(path)?;
-            let (hash, size) = hash_and_copy(source, output, entry.size)?;
-            if size != entry.size || hex::encode(hash) != entry.sha256.to_ascii_lowercase() {
-                return Err(PackError::ResourceHashMismatch {
-                    path: entry.path.clone(),
-                });
+            // Only small resources can be requested through read_metadata.
+            // Authenticate the rest in place in the private ZIP snapshot.
+            if entry.role == "resource" && entry.size > MAX_MANIFEST as u64 {
+                copy_verified(source, io::sink(), entry)?;
+            } else {
+                copy_verified(source, stage_file(staging.path(), &entry.path)?, entry)?;
             }
-            remaining -= size;
         }
         let layout = image::verify(package, staging.path(), self.limits.unpacked_layer_bytes)?;
         Ok(VerifiedOciPackage {
-            verified: VerifiedRuntimePackage {
-                manifest,
-                manifest_raw: self.metadata.manifest_raw,
-                sig_raw: self.metadata.signature_raw,
-                signing_public_key: public_key.to_bytes(),
-            },
+            verified,
             staging,
             layout,
             digest: self.digest,
+            unpacked_limit: self.limits.unpacked_layer_bytes,
         })
     }
 }
@@ -167,6 +182,7 @@ pub struct VerifiedOciPackage {
     staging: TempDir,
     layout: ImageLayout,
     digest: [u8; 32],
+    unpacked_limit: u64,
 }
 
 impl VerifiedOciPackage {
@@ -223,7 +239,54 @@ fn read_manifest(
     Ok((parse_runtime_manifest(source)?, raw))
 }
 
-/// Pack an OCI image tar and its declared metadata from private snapshots.
+fn stage_file(root: &Path, name: &str) -> Result<File, PackError> {
+    let path = root.join(name);
+    fs::create_dir_all(
+        path.parent()
+            .ok_or_else(|| invalid("invalid payload path"))?,
+    )?;
+    Ok(File::options().create_new(true).write(true).open(path)?)
+}
+
+fn copy_verified(
+    source: impl Read,
+    destination: impl Write,
+    entry: &PackageFileEntry,
+) -> Result<(), PackError> {
+    let (hash, size) = hash_and_copy(source, destination, entry.size)?;
+    if size != entry.size || !hex::encode(hash).eq_ignore_ascii_case(&entry.sha256) {
+        return Err(PackError::ResourceHashMismatch {
+            path: entry.path.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn open_payload(root: &Path, name: &str) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        writer::open_below(root, name)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut source = root.to_path_buf();
+        for component in Path::new(name).components() {
+            source.push(component);
+            if fs::symlink_metadata(&source)?.is_symlink() {
+                return Err(io::Error::other("OCI payload path contains a symlink"));
+            }
+        }
+        if !source.is_file() || !source.canonicalize()?.starts_with(root) {
+            return Err(io::Error::other(
+                "OCI payload must be a regular file within its root",
+            ));
+        }
+        File::open(source)
+    }
+}
+
+/// Pack verified code from a private snapshot. Resource files are hashed
+/// before signing and checked again while streaming them to the empty output.
 pub fn pack_oci_package<W: Write + Seek>(
     mut manifest: ActrPackageManifest,
     payload_root: &Path,
@@ -238,31 +301,19 @@ pub fn pack_oci_package<W: Write + Seek>(
     manifest.signature.algorithm = "ed25519".into();
     manifest.signature.key_id = crate::compute_key_id(&signing_key.verifying_key().to_bytes());
     manifest.validate()?;
+    declared_payloads(&manifest)?;
 
     let limits = limits.capped();
     let root = payload_root.canonicalize()?;
     let staging = tempfile::tempdir()?;
     let mut remaining = limits.archive_bytes;
     for entry in &mut manifest.files {
-        let mut source = root.clone();
-        for component in Path::new(&entry.path).components() {
-            source.push(component);
-            require(
-                !fs::symlink_metadata(&source)?.is_symlink(),
-                "OCI payload path contains a symlink",
-            )?;
-        }
-        require(
-            source.is_file() && source.canonicalize()?.starts_with(&root),
-            "OCI payload must be a regular file within the payload root",
-        )?;
-        let target = staging.path().join(&entry.path);
-        fs::create_dir_all(target.parent().unwrap())?;
-        let (hash, size) = hash_and_copy(
-            File::open(&source)?,
-            File::options().create_new(true).write(true).open(target)?,
-            remaining,
-        )?;
+        let source = open_payload(&root, &entry.path)?;
+        let (hash, size) = if entry.role == "resource" {
+            hash_and_copy(source, io::sink(), remaining)?
+        } else {
+            hash_and_copy(source, stage_file(staging.path(), &entry.path)?, remaining)?
+        };
         entry.sha256 = hex::encode(hash);
         entry.size = size;
         remaining -= size;
@@ -275,67 +326,137 @@ pub fn pack_oci_package<W: Write + Seek>(
     )?;
     let signature = signing_key.sign(manifest_raw.as_bytes());
 
+    write_archive(
+        writer,
+        &manifest,
+        manifest_raw.as_bytes(),
+        &signature.to_bytes(),
+        limits,
+        staging.path(),
+        |name| open_payload(&root, name),
+    )
+}
+
+// Snapshot packing and detached signing share one STORE/ZIP64 layout.
+fn write_archive<W: Write + Seek, R: Read>(
+    mut writer: W,
+    manifest: &ActrPackageManifest,
+    manifest_raw: &[u8],
+    signature: &[u8; 64],
+    limits: OciLimits,
+    staging: &Path,
+    mut open_resource: impl FnMut(&str) -> io::Result<R>,
+) -> Result<W, PackError> {
+    require(
+        writer.stream_position()? == 0 && writer.seek(SeekFrom::End(0))? == 0,
+        "OCI archive requires an empty output at offset zero",
+    )?;
+    let expected = writer::archive_size(manifest, manifest_raw.len(), limits.archive_bytes)?;
     let mut zip = ZipWriter::new(writer);
-    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let stored = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default());
     zip.start_file("manifest.toml", stored)?;
-    zip.write_all(manifest_raw.as_bytes())?;
+    zip.write_all(manifest_raw)?;
     zip.start_file("manifest.sig", stored)?;
-    zip.write_all(&signature.to_bytes())?;
+    zip.write_all(signature)?;
     for entry in &manifest.files {
-        zip.start_file(
-            &entry.path,
-            stored.large_file(entry.size >= u32::MAX as u64),
-        )?;
-        io::copy(&mut File::open(staging.path().join(&entry.path))?, &mut zip)?;
+        zip.start_file(&entry.path, stored.large_file(entry.size >= ZIP32_SENTINEL))?;
+        if entry.role == "resource" {
+            copy_verified(open_resource(&entry.path)?, &mut zip, entry)?;
+        } else {
+            copy_verified(File::open(staging.join(&entry.path))?, &mut zip, entry)?;
+        }
     }
     let mut writer = zip.finish()?;
     require(
-        writer.seek(SeekFrom::End(0))? <= limits.archive_bytes,
-        "OCI archive size limit exceeded",
+        writer.seek(SeekFrom::End(0))? == expected,
+        "unexpected final ZIP size",
     )?;
     Ok(writer)
+}
+
+fn declared_payloads(manifest: &ActrPackageManifest) -> Result<BTreeMap<&str, u64>, PackError> {
+    let files: BTreeMap<_, _> = manifest
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.size))
+        .collect();
+    require(
+        files.len() == manifest.files.len()
+            && files.keys().all(|path| {
+                !matches!(*path, "manifest.toml" | "manifest.sig")
+                    && !path.contains(':')
+                    && !path.chars().any(char::is_control)
+                    && path.match_indices('/').all(|(i, _)| {
+                        !matches!(&path[..i], "manifest.toml" | "manifest.sig")
+                            && !files.contains_key(&path[..i])
+                    })
+            }),
+        "ambiguous OCI payload paths",
+    )?;
+    Ok(files)
 }
 
 fn verify_entries(
     archive: &mut ZipArchive<File>,
     manifest: &ActrPackageManifest,
 ) -> Result<(), PackError> {
-    let declared: BTreeSet<_> = manifest
-        .files
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect();
+    let declared = declared_payloads(manifest)?;
     require(
         archive.len() == declared.len() + 2,
         "OCI archive entries do not match its manifest",
     )?;
-    require(
-        !archive.has_overlapping_entries()?,
-        "OCI ZIP entries overlap",
-    )?;
-    let central_start = archive.central_directory_start();
+    let mut spans = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
         let name = entry.name()?;
+        let start = entry
+            .data_start()
+            .ok_or_else(|| invalid("missing ZIP data offset"))?;
         require(
             matches!(name.as_ref(), "manifest.toml" | "manifest.sig")
-                || declared.contains(name.as_ref()),
-            "undeclared OCI ZIP entry",
+                || declared.get(name.as_ref()) == Some(&entry.size()),
+            "undeclared OCI ZIP entry or signed size mismatch",
         )?;
         require(
             entry.is_file()
                 && !entry.encrypted()
                 && entry.compression() == CompressionMethod::Stored
+                && entry.compressed_size() == entry.size()
+                && entry.name_raw() == name.as_bytes()
+                && entry
+                    .header_start()
+                    .checked_add(30 + MAX_ENTRY_METADATA)
+                    .is_some_and(|max| start <= max)
                 && entry
                     .unix_mode()
-                    .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000))
-                && entry
-                    .data_start()
-                    .and_then(|offset| offset.checked_add(entry.compressed_size()))
-                    .is_some_and(|end| end <= central_start),
-            "OCI ZIP entries must be unencrypted regular STORE files",
+                    .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000)),
+            "unexpected OCI STORE entry",
         )?;
+        spans.push((
+            entry.header_start(),
+            start
+                .checked_add(entry.size())
+                .ok_or_else(|| invalid("invalid ZIP data range"))?,
+        ));
     }
+    // Reject gaps before asking the ZIP library to compare local headers.
+    // Its fallback scans any gaps for unlisted files, which can be unbounded.
+    spans.sort_unstable();
+    let mut end = 0;
+    for (start, next) in spans {
+        require(
+            start == end && next > start,
+            "overlapping or unlisted ZIP entry",
+        )?;
+        end = next;
+    }
+    require(
+        end == archive.central_directory_start(),
+        "unexpected gap before the ZIP directory",
+    )?;
+    archive.validate_header_consistency()?;
     Ok(())
 }
 
@@ -488,7 +609,7 @@ mod tests {
     use super::*;
     use crate::RegistrationManifest;
 
-    fn image_fixture(folder: &Path, diff_id: String) -> ActrPackageManifest {
+    pub(super) fn image_fixture(folder: &Path, diff_id: String) -> ActrPackageManifest {
         image_with_layer(folder, diff_id, &[0; 1024])
     }
 
@@ -587,6 +708,53 @@ sha256 = "{zero_hash}"
             assert_eq!(result.archive_bytes, n.min(128 << 30));
             assert_eq!(result.unpacked_layer_bytes, n.min(256 << 30));
         }
+    }
+
+    #[test]
+    fn packing_checks_output_origin_and_exact_archive_budget_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = image_fixture(
+            dir.path(),
+            format!("sha256:{}", hex::encode(Sha256::digest([0; 1024]))),
+        );
+        let key = SigningKey::from_bytes(&[73; 32]);
+        let limits = OciLimits::default();
+        let pack = |writer: &mut Cursor<Vec<u8>>, limits| {
+            pack_oci_package(manifest.clone(), dir.path(), &key, writer, limits).map(drop)
+        };
+        for mut start in [Cursor::new(b"prior".to_vec()), Cursor::new(Vec::new())] {
+            start.set_position(1);
+            let before = start.get_ref().clone();
+            assert!(pack(&mut start, limits).is_err());
+            assert_eq!(*start.get_ref(), before);
+        }
+        let mut existing = Cursor::new(b"prior".to_vec());
+        assert!(pack(&mut existing, limits).is_err());
+        assert_eq!(existing.into_inner(), b"prior");
+        let mut valid = Cursor::new(Vec::new());
+        pack(&mut valid, limits).unwrap();
+        let len = valid.get_ref().len() as u64;
+        let mut output = Cursor::new(Vec::new());
+        assert!(
+            pack(
+                &mut output,
+                OciLimits {
+                    archive_bytes: len - 1,
+                    ..limits
+                }
+            )
+            .is_err()
+        );
+        assert!(output.get_ref().is_empty());
+        pack(
+            &mut output,
+            OciLimits {
+                archive_bytes: len,
+                ..limits
+            },
+        )
+        .unwrap();
+        assert_eq!(valid.into_inner(), output.into_inner());
     }
 
     #[test]

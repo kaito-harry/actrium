@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod local;
 pub mod loran;
 pub use asp_protocol as protocol;
 pub mod publishers;

@@ -12,6 +12,7 @@ name = "loran"
 path = "src/main.rs"
 
 [features]
+compute-verifier = []
 default = ["admin-ui"]
 admin-ui = ["dep:mime_guess"]
 opentelemetry = [

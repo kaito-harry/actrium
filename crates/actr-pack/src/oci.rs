@@ -19,7 +19,7 @@ mod layout;
 #[cfg(not(target_arch = "wasm32"))]
 pub use archive::{
     OciArchive, OciLimits, VerifiedOciPackage, pack_oci_package, read_file_manifest,
-    read_open_file_manifest,
+    read_open_file_manifest, resources, writer,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use archive::{hash_and_copy, open_zip};
@@ -31,6 +31,8 @@ pub const OCI_AMD64_PLATFORM: &str = "linux/amd64";
 pub const OCI_ARM64_PLATFORM: &str = "linux/arm64";
 pub const DATA_READ_ONLY: &str = "fs.data.read-only";
 pub const DATA_READ_WRITE: &str = "fs.data.read-write";
+/// Requires the independently authorized accelerator deployment path.
+pub const GPU_CUDA: &str = "gpu.cuda";
 pub const ACTR_RECEIVE: &str = "actr.receive";
 pub const STREAM_RECEIVE: &str = "actr.stream.receive";
 pub const STREAM_SEND: &str = "actr.stream.send";
@@ -117,6 +119,7 @@ pub(crate) fn validate_oci_manifest(manifest: &ActrPackageManifest) -> Result<()
             capability.as_str(),
             DATA_READ_ONLY
                 | DATA_READ_WRITE
+                | GPU_CUDA
                 | ACTR_RECEIVE
                 | STREAM_RECEIVE
                 | STREAM_SEND

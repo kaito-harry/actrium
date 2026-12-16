@@ -25,6 +25,8 @@ use platform::{
 use sqlx::{SqliteConnection, SqlitePool};
 use std::{path::Path, sync::Arc, time::Duration};
 
+#[cfg(feature = "compute-verifier")]
+pub mod attestation;
 mod package;
 mod query;
 mod state;

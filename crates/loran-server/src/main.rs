@@ -8,7 +8,10 @@ mod cli;
 mod error;
 mod process;
 mod recording_pipeline;
-mod service;
+#[cfg(test)]
+pub mod service;
+#[cfg(not(test))]
+use loran_server::service;
 
 use anyhow::Context;
 use clap::Parser;

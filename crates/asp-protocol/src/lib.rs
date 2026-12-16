@@ -1,6 +1,8 @@
 //! Shared ASP task, deployment, and artifact verification types.
 
+pub mod accelerator;
 pub mod artifact;
+pub mod local;
 
 use std::collections::BTreeMap;
 

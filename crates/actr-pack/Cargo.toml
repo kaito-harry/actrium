@@ -47,5 +47,8 @@ tar = { version = "0.4", default-features = false }
 actr-config.workspace = true
 actr-service-compat.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [dev-dependencies]
 rand.workspace = true

@@ -164,6 +164,12 @@ impl OciWorkload {
                 .all(|capability| config.allowed_capabilities.contains(capability)),
             "OCI deployment does not grant all required capabilities"
         );
+        ensure!(
+            !capabilities
+                .iter()
+                .any(|cap| cap == actr_pack::oci::GPU_CUDA),
+            "GPU workloads require a verified launcher and an exclusive device grant"
+        );
         let stream_permissions = StreamPermissions::new(&config, &capabilities, policy.is_some())?;
         let mut privacy = package.privacy_contract()?;
         let resolved = actr_pack::deployment::resolve(
@@ -285,16 +291,26 @@ impl OciWorkload {
                 return Err(ActrError::TimedOut);
             }
         };
-        self.invoke(
-            wire::InvocationKind::Start,
-            invocation,
-            Some(ctx),
-            None,
-            None,
-            deadline,
-        )
-        .await
-        .map(drop)
+        if let Err(error) = self
+            .invoke(
+                wire::InvocationKind::Start,
+                invocation,
+                Some(ctx),
+                None,
+                None,
+                deadline,
+            )
+            .await
+        {
+            // A failed Start never hands a running node to the caller. Join any
+            // pending supervisor cleanup before the executor drops the workload.
+            self.admission.failed(GuestFailure::Disconnected);
+            if let Err(cleanup) = self.stop_container().await {
+                tracing::warn!(%cleanup, "OCI startup cleanup requires reconciliation");
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) async fn on_ready(
@@ -414,6 +430,10 @@ impl OciWorkload {
 
     pub(crate) async fn shutdown(&mut self) -> ActrResult<()> {
         self.admission.status.send_replace(Status::Stopping);
+        self.stop_container().await
+    }
+
+    async fn stop_container(&mut self) -> ActrResult<()> {
         if let Some(cleanup) = self.cleanup.take() {
             cleanup
                 .await
