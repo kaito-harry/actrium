@@ -443,20 +443,38 @@ fn restore_private_key_permissions(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn https(ca: Option<&Path>, identity: Option<&[u8]>) -> Result<Client> {
+fn asp_client(ca: &Path, pinned: bool, identity: Option<&[u8]>) -> Result<Client> {
     let mut builder = Client::builder()
         .use_rustls_tls()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(ca) = ca {
-        for cert in reqwest::Certificate::from_pem_bundle(&fs::read(ca)?)? {
-            builder = builder.add_root_certificate(cert);
-        }
+    let roots = reqwest::Certificate::from_pem_bundle(&fs::read(ca)?)?;
+    if pinned {
+        // An injected VM controller enrolls against the provisioned ASP only.
+        ensure!(!roots.is_empty(), "missing ASP trust anchor");
+        builder = builder
+            .https_only(true)
+            .tls_built_in_root_certs(false)
+            .no_proxy();
+    }
+    for cert in roots {
+        builder = builder.add_root_certificate(cert);
     }
     if let Some(identity) = identity {
         builder = builder.identity(reqwest::Identity::from_pem(identity)?);
     }
     Ok(builder.build()?)
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_vm_enrollment_needs_an_explicit_root() -> Result<()> {
+    let ca = tempfile::NamedTempFile::new()?;
+    assert!(asp_client(ca.path(), true, None).is_err());
+    let pair = rcgen::generate_simple_self_signed(vec!["pool.example".into()])?;
+    fs::write(ca.path(), pair.cert.pem())?;
+    asp_client(ca.path(), true, None)?;
+    Ok(())
 }
 
 struct AgentSession {
@@ -476,7 +494,11 @@ impl AgentSession {
         Ok(Self {
             pool_id: enrollment.pool_id,
             expires_at: certificate.validity().not_after.to_datetime(),
-            client: https(Some(&config.ca_certificate), Some(identity.as_bytes()))?,
+            client: asp_client(
+                &config.ca_certificate,
+                config.vm_control.is_some(),
+                Some(identity.as_bytes()),
+            )?,
         })
     }
 
@@ -551,19 +573,21 @@ async fn enroll(config: &Config, private_key: &str, pool_id: Option<Uuid>) -> Re
         None => "Agent needs a one-time invitation",
     })?;
     let invitation = fs::read_to_string(path)?.trim().to_owned();
-    Ok(https(Some(&config.ca_certificate), None)?
-        .post(config.asp_url.join("v1/agent/enroll")?)
-        .json(&Enroll {
-            invitation,
-            csr: agent_csr(private_key)?,
-            capacity: config.capacity.clone(),
-            pool_id,
-        })
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+    Ok(
+        asp_client(&config.ca_certificate, config.vm_control.is_some(), None)?
+            .post(config.asp_url.join("v1/agent/enroll")?)
+            .json(&Enroll {
+                invitation,
+                csr: agent_csr(private_key)?,
+                capacity: config.capacity.clone(),
+                pool_id,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?,
+    )
 }
 
 async fn join(config: &Config, private_key: &str) -> Result<AgentSession> {
