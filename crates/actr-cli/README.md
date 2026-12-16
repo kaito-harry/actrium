@@ -15,6 +15,28 @@ Meta (3):               actr config | version | completion
 
 Full help: `actr --help`, then drill down with `actr <command> --help`.
 
+## Embedding a service host
+
+An executable that needs a small command surface can depend on this library
+with `default-features = false` and `features = ["host"]`. Implement
+`actr_cli::host::Host`, select the capabilities for that process and call
+`actr_cli::host::run(&host).await`. The parser registers only those actions
+and rejects other names and unexpected arguments. Each action reaches the
+provider as a typed `Command`.
+
+| Capability | Command |
+| --- | --- |
+| Agent | `actr asp-agent run` |
+| Broker and Workload | `actr confidential broker` and `actr confidential workload` |
+| ManagedRelay | `actr oci managed-relay` |
+| Operator | `actr confidential evidence` and administrative actions |
+
+The embedding host implements `actr version` and enforces account, deployment
+and authorization checks. Keep operators, agents, privileged workloads
+and guest transports in separate processes. The host-only library embeds
+no developer assets and starts no service on its own. The default
+`developer-tools` feature still builds the usual project CLI.
+
 ## Developer signing keys
 
 Generate a Publisher-bound Ed25519 key pair for Actr Package submissions.

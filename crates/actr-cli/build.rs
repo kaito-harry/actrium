@@ -6,6 +6,11 @@ use std::process::Command;
 const GENERATED_WEB_ASSETS: &[&str] = &["actr_sw_host_bg.wasm", "actr_sw_host.js"];
 
 fn main() {
+    if !cfg!(feature = "developer-tools") {
+        // The library-only host command parser embeds no developer assets.
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
     // Only run if we are in a git repository
     let output = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
