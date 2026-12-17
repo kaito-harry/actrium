@@ -81,7 +81,7 @@ pub struct CreateRequestArgs {
     /// Actr Facility Provider ID of the receiving Actr Facility Provider
     #[arg(long, value_name = "ID")]
     pub provider: String,
-    /// JSON file containing primary_package, front_package and the complete packages map
+    /// JSON file containing a complete package selection
     #[arg(long, value_name = "FILE")]
     pub selection: PathBuf,
     /// How members join the app (invite-only or open).
@@ -311,9 +311,20 @@ fn sign_profile(
         selection.check().map_err(anyhow::Error::msg)?;
         if let Some(fields) = profile.as_object_mut() {
             fields.remove("package");
+            fields.remove("service_caller");
+        }
+        if let Some(caller) = selection.service_caller {
+            profile["service_caller"] = caller.into();
         }
         profile["primary_package"] = selection.primary_package.into();
-        profile["front_package"] = selection.front_package.into();
+        if selection.front_package.is_empty() {
+            profile
+                .as_object_mut()
+                .context("invalid profile")?
+                .remove("front_package");
+        } else {
+            profile["front_package"] = selection.front_package.into();
+        }
         profile["packages"] = serde_json::to_value(selection.packages)?;
     }
     profile["issued_at"] = chrono::Utc::now()
@@ -392,7 +403,13 @@ fn retire_request(key_path: &Path, mut profile: Value) -> Result<Value> {
     }
     profile["app"]["status"] = "retired".into();
     if let Value::Object(members) = &mut profile {
-        for field in ["primary_package", "front_package", "packages", "package"] {
+        for field in [
+            "primary_package",
+            "front_package",
+            "service_caller",
+            "packages",
+            "package",
+        ] {
             members.remove(field);
         }
     }

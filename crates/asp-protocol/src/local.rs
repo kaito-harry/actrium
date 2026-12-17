@@ -3,12 +3,9 @@
 //! participates in the identity check only.
 use crate::{Artifact, Deployment, Package, Resources, artifact::validate_digest};
 use actr_pack::{
-    ActrPackageManifest, DEFAULT_MAX_VERIFIED_ENTRY_BYTES, MAX_ARCHIVE_BYTES,
-    MAX_REGISTRATION_MANIFEST_BYTES, compute_key_id,
-    egress::{ACTR_CALL_CAPABILITY, HTTP_CAPABILITY, HTTPS_CAPABILITY, PRIVACY_CONTRACT_PATH},
+    ActrPackageManifest, MAX_ARCHIVE_BYTES, MAX_REGISTRATION_MANIFEST_BYTES, compute_key_id,
+    egress::PRIVACY_CONTRACT_PATH,
     oci::{ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA},
-    realm::check_realm_pair,
-    verify_actr_package,
 };
 use actr_protocol::{
     ActrType,
@@ -24,7 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use uuid::Uuid;
 
-const DOMAIN: &str = "actrium/asp-local-release/1";
+const DOMAIN: &str = "actrium/asp-local-release/2";
 const MAX_VALIDITY_MS: u64 = 86_400_000;
 #[cfg(test)]
 const MODEL_INDEX: &str = "resources/model-files.sha256";
@@ -46,6 +43,7 @@ fn strict<'de, D: Deserializer<'de>, T: DeserializeOwned + Serialize>(d: D) -> R
 pub struct Release {
     pub audience: String,
     pub pool_id: Uuid,
+    pub service_id: Uuid,
     pub issued_ms: u64,
     pub expires_ms: u64,
     pub policy: String,
@@ -57,6 +55,8 @@ pub struct Release {
     pub resources: Resources,
     pub manifest_sha256: String,
     pub oci_sha256: String,
+    pub rpc_sha256: String,
+    pub caller_type: String,
     pub model_sha256: String,
     pub hardware_profile_sha256: String,
 }
@@ -102,14 +102,11 @@ fn publisher(artifact: &Artifact) -> Result<VerifyingKey> {
 }
 
 impl Release {
-    fn front(&self) -> Result<&Artifact> {
-        self.package.front.as_ref().context("missing local Front")
-    }
-
     pub fn signing_input(&self) -> Result<Vec<u8>> {
         ensure!(
             self.public_only
                 && !self.pool_id.is_nil()
+                && !self.service_id.is_nil()
                 && ActrUri::from_domain(&self.audience)?.domain() == self.audience
                 && self.issued_ms > 0
                 && self.expires_ms > self.issued_ms
@@ -145,22 +142,28 @@ impl Release {
         for d in [
             &self.manifest_sha256,
             &self.oci_sha256,
+            &self.rpc_sha256,
             &self.model_sha256,
             &self.hardware_profile_sha256,
         ] {
             digest(d)?;
         }
-        let front = self.front()?;
         let service = &self.package.service;
         ensure!(
             self.package.profile == CONTAINER_PROFILE
                 && self.package.publisher_id.is_none()
-                && front.actor_type != service.actor_type
-                && front.sha256 != service.sha256,
+                && self.package.front.is_none(),
             "invalid pool-local package selection"
         );
         publisher(service)?;
-        publisher(front)?;
+        let caller = ActrType::from_string_repr(&self.caller_type)?;
+        caller.validate()?;
+        ensure!(
+            !self.caller_type.contains('*')
+                && caller.to_string_repr() == self.caller_type
+                && self.caller_type != service.actor_type,
+            "invalid caller scope"
+        );
         Ok(jcs(&json!([DOMAIN, self])).into_bytes())
     }
 
@@ -225,27 +228,31 @@ impl<'a> VerifiedRelease<'a> {
         Ok(())
     }
 
-    /// Verify detached Service metadata and a complete, independently signed
-    /// Front. The worker still verifies the archive and every model resource.
+    /// Verify detached Service metadata. The worker verifies all archive resources.
     pub fn verify_metadata(
         &self,
         raw_manifest: &[u8],
         manifest_sig: &[u8],
-        front_archive: &[u8],
     ) -> Result<ActrPackageManifest> {
         let r = self.0;
         let service = &r.package.service;
-        let front = r.front()?;
         ensure!(
             raw_manifest.len() <= MAX_REGISTRATION_MANIFEST_BYTES
-                && hex::encode(hash_bytes(raw_manifest)) == r.manifest_sha256
-                && front_archive.len() <= DEFAULT_MAX_VERIFIED_ENTRY_BYTES
-                && hex::encode(hash_bytes(front_archive)) == front.sha256,
+                && hex::encode(hash_bytes(raw_manifest)) == r.manifest_sha256,
             "local metadata digest mismatch"
         );
         publisher(service)?.verify_strict(raw_manifest, &Signature::from_slice(manifest_sig)?)?;
         let m = ActrPackageManifest::from_toml(std::str::from_utf8(raw_manifest)?)?;
+        m.validate()?;
         let oci = m.workload.oci.as_ref().context("missing OCI descriptor")?;
+        let rpc = m.rpc_contract()?.context("missing RPC contract")?;
+        ensure!(
+            m.files.iter().any(|f| f.path == rpc
+                && f.role == "contract"
+                && f.size > 0
+                && f.sha256 == r.rpc_sha256),
+            "unexpected Service RPC contract"
+        );
         let mut caps = m.host.required_capabilities.clone();
         caps.sort_unstable();
         ensure!(
@@ -254,6 +261,7 @@ impl<'a> VerifiedRelease<'a> {
                 && m.workload.profile == CONTAINER_PROFILE
                 && oci.digest.strip_prefix("sha256:") == Some(r.oci_sha256.as_str())
                 && oci.env.is_empty()
+                && m.host.optional_capabilities.is_empty()
                 && m.dependencies.is_empty()
                 && m.workload.config.is_empty()
                 && m.workload.http.is_empty()
@@ -285,30 +293,6 @@ impl<'a> VerifiedRelease<'a> {
                     && f.size > 0),
             "missing or inconsistent resource inventory"
         );
-        let f = verify_actr_package(front_archive, &publisher(front)?)?.manifest;
-        ensure!(
-            f.actr_type() == front.actor_type
-                && f.dependencies.len() == 1
-                && f.dependencies
-                    .get("service")
-                    .is_some_and(|d| d.version == format!("={}", m.actr.version))
-                && f.files
-                    .iter()
-                    .any(|e| e.path == "manifest.lock.toml" && e.role == "lock" && e.size > 0)
-                && f.workload.config.is_empty()
-                && f.workload.http.is_empty()
-                && !f
-                    .host
-                    .required_capabilities
-                    .iter()
-                    .chain(&f.host.optional_capabilities)
-                    .any(|c| matches!(
-                        c.as_str(),
-                        HTTP_CAPABILITY | HTTPS_CAPABILITY | ACTR_CALL_CAPABILITY
-                    )),
-            "invalid local Front or external grants"
-        );
-        check_realm_pair(&m, &f)?;
         Ok(m)
     }
 
@@ -317,7 +301,9 @@ impl<'a> VerifiedRelease<'a> {
     pub fn verify_deployment(&self, d: &Deployment, expected_href: &str) -> Result<()> {
         let r = self.0;
         ensure!(
-            d.profile_sequence > 0
+            !d.open_join
+                && d.generate_peer_acl
+                && d.profile_sequence > 0
                 && parse_realm_name(&d.realm)?.domain() == r.audience
                 && d.service_href == expected_href
                 && serde_json::to_value(&d.package)? == serde_json::to_value(&r.package)?
@@ -354,7 +340,7 @@ impl<'a> VerifiedRelease<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actr_pack::{ActrPackOptions, pack_actr_package};
+    use actr_pack::egress::HTTPS_CAPABILITY;
     use std::collections::BTreeMap;
 
     const DOMAIN_NAME: &str = "local.example";
@@ -366,9 +352,6 @@ mod tests {
     }
     fn service_key() -> SigningKey {
         SigningKey::from_bytes(&[2; 32])
-    }
-    fn front_key() -> SigningKey {
-        SigningKey::from_bytes(&[3; 32])
     }
     fn artifact(name: &str, key: &SigningKey, hash: [u8; 32]) -> Artifact {
         let pk = key.verifying_key().to_bytes();
@@ -383,33 +366,7 @@ mod tests {
         json!({"path":path, "role":role, "media-type":media, "size":path.len(),
             "sha256":hex::encode(hash_bytes(path.as_bytes()))})
     }
-    fn front(mutate: impl FnOnce(&mut ActrPackageManifest)) -> Vec<u8> {
-        let mut manifest: ActrPackageManifest=serde_json::from_value(json!({
-            "format":"actr-package/2",
-            "actr":{"publisher":"example.org","name":"ui","version":"1.0.0"},
-            "workload":{"profile":"keel.guest/1","entry":"guest.js",
-                "keel":{"runtime":"js","guest-api":"keel.guest/1"}},
-            "host":{"profile":"actr.host/1","api":"1.0.0","required-capabilities":["service.call"]},
-            "dependencies":{"service":{"actr":"example.org/inference","version":"=1.0.0","contract":PROTO}},
-            "signature":{"algorithm":"ed25519","key-id":"placeholder"},
-            "files":[entry("guest.js","workload","text/javascript"),entry(PROTO,"contract","text/plain"),
-                entry("manifest.lock.toml","lock","application/toml")]
-        })).unwrap();
-        mutate(&mut manifest);
-        let payloads = manifest
-            .files
-            .iter()
-            .map(|e| (e.path.clone(), e.path.as_bytes().to_vec()))
-            .collect();
-        pack_actr_package(&ActrPackOptions {
-            manifest,
-            payloads,
-            signing_key: front_key(),
-        })
-        .unwrap()
-    }
-    fn fixture() -> (Release, ActrPackageManifest, Vec<u8>) {
-        let bytes = front(|_| {});
+    fn fixture() -> (Release, ActrPackageManifest) {
         let service = artifact("inference", &service_key(), [9; 32]);
         let oci_sha256 = "ab".repeat(32);
         let manifest:ActrPackageManifest=serde_json::from_value(json!({
@@ -429,6 +386,7 @@ mod tests {
         let release = Release {
             audience: DOMAIN_NAME.into(),
             pool_id: Uuid::from_u128(12),
+            service_id: Uuid::from_u128(13),
             issued_ms: NOW,
             expires_ms: NOW + MAX_VALIDITY_MS,
             policy: actr_protocol::verifier::compute::POLICY_VERSION.into(),
@@ -437,7 +395,7 @@ mod tests {
                 name: "example".into(),
                 profile: CONTAINER_PROFILE.into(),
                 service,
-                front: Some(artifact("ui", &front_key(), hash_bytes(&bytes))),
+                front: None,
                 publisher_id: None,
             },
             size: 64 << 30,
@@ -448,10 +406,12 @@ mod tests {
             },
             manifest_sha256: hex::encode(hash_bytes(manifest.to_toml().unwrap().as_bytes())),
             oci_sha256,
+            rpc_sha256: hex::encode(hash_bytes(PROTO.as_bytes())),
+            caller_type: "example.org/client@1.0.0".into(),
             model_sha256: hex::encode(hash_bytes(MODEL_INDEX.as_bytes())),
             hardware_profile_sha256: "ef".repeat(32),
         };
-        (release, manifest, bytes)
+        (release, manifest)
     }
     fn verify(s: &SignedRelease) -> Result<VerifiedRelease<'_>> {
         s.verify(
@@ -488,7 +448,7 @@ mod tests {
 
     #[test]
     fn verifies_independent_signatures_and_the_exact_local_artifact() {
-        let (r, m, f) = fixture();
+        let (r, m) = fixture();
         let signed = r.clone().sign(&operator()).unwrap();
         let wire = serde_json::to_vec(&signed).unwrap();
         let decoded: SignedRelease = serde_json::from_slice(&wire).unwrap();
@@ -496,18 +456,20 @@ mod tests {
         assert_eq!(v.release().digest().unwrap(), r.digest().unwrap());
         let raw = m.to_toml().unwrap();
         let sig = service_key().sign(raw.as_bytes()).to_bytes();
-        assert_eq!(v.verify_metadata(raw.as_bytes(), &sig, &f).unwrap(), m);
+        assert_eq!(v.verify_metadata(raw.as_bytes(), &sig).unwrap(), m);
         assert!(
-            v.verify_metadata(
-                raw.as_bytes(),
-                &operator().sign(raw.as_bytes()).to_bytes(),
-                &f
-            )
-            .is_err()
+            v.verify_metadata(raw.as_bytes(), &operator().sign(raw.as_bytes()).to_bytes(),)
+                .is_err()
         );
-        assert!(v.verify_metadata(raw.as_bytes(), &sig, &f[1..]).is_err());
+        let mut legacy = signed.clone();
+        legacy.signature = hex::encode(
+            operator()
+                .sign(jcs(&json!(["actrium/asp-local-release/1", r])).as_bytes())
+                .to_bytes(),
+        );
+        assert!(verify(&legacy).is_err());
         assert!(
-            v.verify_metadata(format!("{raw}\n").as_bytes(), &sig, &f)
+            v.verify_metadata(format!("{raw}\n").as_bytes(), &sig)
                 .is_err()
         );
         v.verify_archive([9; 32], r.size).unwrap();
@@ -532,7 +494,7 @@ mod tests {
 
     #[test]
     fn admission_trust_scope_time_and_budgets_are_mandatory() {
-        let (r, _, _) = fixture();
+        let (r, _) = fixture();
         let s = r.clone().sign(&operator()).unwrap();
         let k = operator().verifying_key();
         assert!(
@@ -544,7 +506,10 @@ mod tests {
         for now in [NOW - 1, r.expires_ms] {
             assert!(s.verify(&k, r.pool_id, DOMAIN_NAME, now).is_err());
         }
-        let changes: [fn(&mut Release); 10] = [
+        let changes: [fn(&mut Release); 13] = [
+            |x| x.service_id = Uuid::from_u128(99),
+            |x| x.rpc_sha256 = "0a".repeat(32),
+            |x| x.caller_type = "example.org/other@2.0.0".into(),
             |x| x.policy.push('x'),
             |x| x.size += 1,
             |x| x.resources.cpu_millis += 1,
@@ -553,7 +518,7 @@ mod tests {
             |x| x.oci_sha256 = "bc".repeat(32),
             |x| x.model_sha256 = "bc".repeat(32),
             |x| x.hardware_profile_sha256 = "bc".repeat(32),
-            |x| x.package.front.as_mut().unwrap().actor_type = "example.org/other@1.0.0".into(),
+            |x| x.package.name.push('x'),
             |x| x.expires_ms -= 1,
         ];
         for change in changes {
@@ -569,7 +534,7 @@ mod tests {
             |x| x.expires_ms += 1,
             |x| x.issued_ms = x.expires_ms,
             |x| x.package.publisher_id = Some(Uuid::from_u128(7)),
-            |x| x.package.front = None,
+            |x| x.package.front = Some(artifact("ui", &operator(), [11; 32])),
             |x| x.model_sha256 = "A0".repeat(32),
             |x| x.package.service.key_id = "bad".into(),
             |x| x.package.profile = "keel.guest/1".into(),
@@ -584,7 +549,7 @@ mod tests {
 
     #[test]
     fn signed_local_archive_budget_is_independent_of_storage_and_expansion() {
-        let (mut release, _, _) = fixture();
+        let (mut release, _) = fixture();
         release.resources.storage_bytes = actr_pack::MAX_UNPACKED_BYTES;
         release.size = MAX_ARCHIVE_BYTES;
         let signed = release.clone().sign(&operator()).unwrap();
@@ -611,18 +576,17 @@ mod tests {
     }
 
     #[test]
-    fn re_signed_metadata_cannot_add_egress_or_substitute_the_model_or_front() {
-        let (r, m, f) = fixture();
-        let check = |mut release: Release, manifest: &ActrPackageManifest, front: &[u8]| {
+    fn re_signed_metadata_cannot_add_egress_or_substitute_the_model() {
+        let (r, m) = fixture();
+        let check = |mut release: Release, manifest: &ActrPackageManifest| {
             let raw = manifest.to_toml().unwrap();
             release.manifest_sha256 = hex::encode(hash_bytes(raw.as_bytes()));
-            release.package.front.as_mut().unwrap().sha256 = hex::encode(hash_bytes(front));
             let signed = release.sign(&operator()).unwrap();
             let signature = service_key().sign(raw.as_bytes()).to_bytes();
             assert!(
                 verify(&signed)
                     .unwrap()
-                    .verify_metadata(raw.as_bytes(), &signature, front)
+                    .verify_metadata(raw.as_bytes(), &signature)
                     .is_err()
             );
         };
@@ -631,29 +595,16 @@ mod tests {
             .host
             .required_capabilities
             .push(HTTPS_CAPABILITY.into());
-        check(r.clone(), &other, &f);
+        check(r.clone(), &other);
         let mut other = m.clone();
         other.files[3].sha256 = "01".repeat(32);
-        check(r.clone(), &other, &f);
+        check(r.clone(), &other);
         let mut other = m.clone();
         other.files[1].sha256 = "01".repeat(32);
-        check(r.clone(), &other, &f);
+        check(r.clone(), &other);
         let mut other = r.clone();
         other.oci_sha256 = "01".repeat(32);
-        check(other, &m, &f);
-        check(
-            r.clone(),
-            &m,
-            &front(|f| f.dependencies.get_mut("service").unwrap().version = "^1.0.0".into()),
-        );
-        check(
-            r,
-            &m,
-            &front(|f| {
-                f.dependencies
-                    .insert("extra".into(), f.dependencies["service"].clone());
-            }),
-        );
+        check(other, &m);
     }
 
     #[test]
@@ -694,7 +645,7 @@ mod tests {
             |x| x.memory_bytes += 1,
             |x| x.storage_bytes += 1,
             |x| x.realm = "pool@different.example".into(),
-            |x| x.package.front = None,
+            |x| x.package.front = Some(artifact("ui", &operator(), [11; 32])),
             |x| {
                 x.public_https
                     .insert("external".into(), "https://other.example".into());

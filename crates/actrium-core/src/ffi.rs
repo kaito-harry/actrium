@@ -1819,6 +1819,7 @@ fn verify_realm_front(
     let selection = AppPackageSelection {
         primary_package: profile.primary_package,
         front_package: profile.front_package,
+        service_caller: None,
         packages: profile
             .packages
             .into_iter()

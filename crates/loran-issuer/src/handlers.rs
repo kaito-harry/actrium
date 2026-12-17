@@ -471,7 +471,7 @@ async fn check_realm_registration<'e>(
         .map_err(|error| membership_error("realm_unavailable", error))?;
     let selection = realm_package_selection(document)?;
     let invalid = |message: String| membership_error("realm_unavailable", message);
-    let (service, front) = selection.selected().map_err(invalid)?;
+    let service = selection.service().map_err(invalid)?;
     let service = service.actr_type().map_err(invalid)?;
     if signer.role != Role::Owner
         && (previous_service
@@ -483,7 +483,10 @@ async fn check_realm_registration<'e>(
             "only the Realm owner registers the Realm's Service",
         ));
     }
-    check_front_manifest_pin(front, request)
+    if selection.front_package.is_empty() {
+        return Ok(());
+    }
+    check_front_manifest_pin(selection.selected().map_err(invalid)?.1, request)
 }
 
 async fn realm_profile_document<'e>(
@@ -523,7 +526,6 @@ pub(crate) async fn check_realm_front_pin<'e>(
         return Ok(());
     };
     // The v10 migration retains the old signed single-package document.
-    // Only that shape can omit the Front selection during credential reissue.
     if let Some(legacy) = document.get("package")
         && ["primary_package", "front_package", "packages"]
             .iter()
@@ -543,6 +545,12 @@ pub(crate) async fn check_realm_front_pin<'e>(
             .map_err(|error| membership_error("realm_unavailable", error));
     }
     let selection = realm_package_selection(document)?;
+    if selection.front_package.is_empty() {
+        return selection
+            .primary_service()
+            .map(|_| ())
+            .map_err(|e| membership_error("realm_unavailable", e));
+    }
     let (_, front) = selection
         .selected()
         .map_err(|error| membership_error("realm_unavailable", error))?;

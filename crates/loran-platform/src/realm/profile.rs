@@ -148,10 +148,7 @@ enum StoredSelection {
 impl StoredSelection {
     fn primary(&self) -> Result<&AppProfilePackage, RealmError> {
         match self {
-            Self::Complete(selection) => selection
-                .selected()
-                .map(|(service, _)| service)
-                .map_err(RealmError::Conflict),
+            Self::Complete(selection) => selection.service().map_err(RealmError::Conflict),
             Self::Legacy(primary) => Ok(primary),
         }
     }
@@ -505,8 +502,8 @@ impl AppProfileRecord {
             record_service_switch(
                 &mut tx,
                 name,
-                old.selected().map_err(RealmError::Conflict)?.0,
-                new.selected().map_err(RealmError::Conflict)?.0,
+                old.service().map_err(RealmError::Conflict)?,
+                new.service().map_err(RealmError::Conflict)?,
                 !update.rollback,
             )
             .await?;
@@ -543,7 +540,7 @@ impl AppProfileRecord {
                 .ok_or_else(|| RealmError::Conflict("App Profile baseline changed".into()))?;
             let previous = read_stored_selection(&previous)?;
             let old = previous.primary()?;
-            let new = selection.selected().map_err(RealmError::Conflict)?.0;
+            let new = selection.service().map_err(RealmError::Conflict)?;
             if let (ProfileWrite::Fetch, StoredSelection::Complete(accepted)) = (&write, &previous)
             {
                 // Signer removal resets the refresh's sequence baseline.

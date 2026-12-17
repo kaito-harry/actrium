@@ -3,15 +3,18 @@
 //! The trusted host authenticates the socket peer, grants and caller. There
 //! is no HostRequest service on this transport. A failed or cancelled exchange
 //! consumes the socket, so a late reply cannot serve a different invocation.
+use super::session::{SessionGate, denied};
 use actr_protocol::{
     ActrError, ActrId, ActrResult, RpcEnvelope,
     oci::{self, Body, Frame, Invocation, InvocationKind},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{net::UnixStream, time::timeout};
 use uuid::Uuid;
 
 pub struct ExternalGuest {
+    service: ActrId,
+    gate: Arc<SessionGate>,
     connection: Option<UnixStream>,
     token: Vec<u8>,
     sequence: u64,
@@ -27,8 +30,11 @@ impl ExternalGuest {
         stream: UnixStream,
         id: ActrId,
         capabilities: Vec<String>,
+        gate: Arc<SessionGate>,
     ) -> ActrResult<Self> {
         let mut guest = Self {
+            gate,
+            service: id.clone(),
             connection: Some(stream),
             token: Uuid::new_v4().as_bytes().to_vec(),
             sequence: 0,
@@ -53,9 +59,29 @@ impl ExternalGuest {
     }
     /// Forward a peer call only after Hyper has authenticated the caller
     /// and applied the Service ACL. Derive the caller from the request context.
-    pub async fn dispatch(&mut self, envelope: RpcEnvelope, caller: ActrId) -> ActrResult<Vec<u8>> {
-        self.invoke(InvocationKind::Dispatch, Some(envelope), caller)
-            .await
+    pub async fn dispatch_authenticated(
+        &mut self,
+        envelope: RpcEnvelope,
+        ctx: &impl actr_framework::Context,
+    ) -> ActrResult<Vec<u8>> {
+        let caller = ctx.caller_id().ok_or_else(denied)?;
+        if ctx.self_id() != &self.service
+            || ctx.request_id() != envelope.request_id
+            || caller.realm != self.service.realm
+            || caller == &self.service
+            || ActrId::from_string_repr(&caller.to_string_repr())
+                .as_ref()
+                .ok()
+                != Some(caller)
+        {
+            return Err(denied());
+        }
+        let header = self.gate.begin(&envelope, caller)?;
+        let reply = self
+            .invoke(InvocationKind::Dispatch, Some(envelope), caller.clone())
+            .await?;
+        self.gate.finish(&header, caller, &reply)?;
+        Ok(reply)
     }
     async fn invoke(
         &mut self,
@@ -121,9 +147,109 @@ impl ExternalGuest {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn guest_starts_without_a_peer_and_only_dispatches_live_authenticated_calls() {
+        use actr_framework::test_support::DummyContext;
+        use actr_protocol::{Direction, verifier::now_ms};
+        let service = ActrId::from_string_repr("2.service@example.test").unwrap();
+        let peer = ActrId::from_string_repr("3.service@example.test").unwrap();
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let gate = Arc::new(SessionGate::default());
+        let expected = service.clone();
+        let expected_peer = peer.clone();
+        let task = tokio::spawn(async move {
+            let mut frame = oci::read_frame(&mut server).await.unwrap();
+            let Some(Body::Hello(hello)) = frame.body.take() else {
+                panic!("expected Hello")
+            };
+            assert_eq!(hello.actr, Some(expected.clone()));
+            frame.body = Some(Body::HelloAck(oci::HelloAck {
+                major: hello.major,
+                minor: hello.minor,
+                capabilities: hello.capabilities,
+            }));
+            oci::write_frame(&mut server, &frame).await.unwrap();
+            for kind in [
+                InvocationKind::Start,
+                InvocationKind::Ready,
+                InvocationKind::Dispatch,
+            ] {
+                let mut frame = oci::read_frame(&mut server).await.unwrap();
+                let Some(Body::Invoke(call)) = frame.body.take() else {
+                    panic!("expected invocation")
+                };
+                assert_eq!(call.kind, kind as i32);
+                let response = if kind == InvocationKind::Dispatch {
+                    assert_eq!(call.caller, Some(expected_peer.clone()));
+                    call.envelope.unwrap().payload.unwrap().to_vec()
+                } else {
+                    assert_eq!(call.caller, Some(expected.clone()));
+                    assert!(call.envelope.is_none());
+                    vec![]
+                };
+                frame.body = Some(Body::InvokeResult(oci::OperationResult::from(Ok(response))));
+                oci::write_frame(&mut server, &frame).await.unwrap();
+            }
+        });
+        let mut live = ExternalGuest::start(
+            client,
+            service.clone(),
+            vec!["actr.receive".into()],
+            gate.clone(),
+        )
+        .await
+        .unwrap();
+        let env = RpcEnvelope {
+            direction: Some(Direction::Request as i32),
+            timeout_ms: 1000,
+            route_key: "example.Service.Call".into(),
+            request_id: "one".into(),
+            payload: Some(vec![1; 72].into()),
+            ..Default::default()
+        };
+        let ctx = DummyContext::new(service.clone()).with_request_id("one");
+        let real = ctx.clone().with_caller_id(peer.clone());
+        assert!(
+            live.dispatch_authenticated(env.clone(), &real)
+                .await
+                .is_err()
+        );
+        gate.grant([1; 32], [2; 16], None, now_ms() + 60_000)
+            .unwrap();
+        for bad in [
+            ctx.clone(),
+            ctx.clone().with_caller_id(service),
+            ctx.clone()
+                .with_caller_id(ActrId::from_string_repr("3.other@example.test").unwrap()),
+            real.clone().with_request_id("two"),
+            DummyContext::new(peer.clone())
+                .with_request_id("one")
+                .with_caller_id(peer),
+        ] {
+            assert!(matches!(
+                live.dispatch_authenticated(env.clone(), &bad).await,
+                Err(ActrError::PermissionDenied(_))
+            ));
+        }
+        assert_eq!(
+            live.dispatch_authenticated(env.clone(), &real)
+                .await
+                .unwrap(),
+            vec![1; 72]
+        );
+        gate.revoke([1; 32], [2; 16]).unwrap();
+        assert!(matches!(
+            live.dispatch_authenticated(env, &real).await,
+            Err(ActrError::PermissionDenied(_))
+        ));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn wrong_sequence_irrevocably_closes_a_session() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let mut guest = ExternalGuest {
+            service: ActrId::from_string_repr("2.service@example.test").unwrap(),
+            gate: Arc::default(),
             connection: Some(client),
             token: vec![4; 16],
             sequence: 6,
@@ -153,7 +279,8 @@ mod tests {
             ExternalGuest::start(
                 stream,
                 ActrId::from_string_repr("2.service@example.test").unwrap(),
-                vec!["actr.receive".into()]
+                vec!["actr.receive".into()],
+                Arc::default(),
             )
             .await
             .is_err()

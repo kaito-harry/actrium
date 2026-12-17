@@ -77,6 +77,34 @@ async fn authorization(id: &str) -> Authorization {
 }
 
 #[test]
+fn standalone_service_accepts_exactly_the_signed_caller() {
+    let mut profile = document(REALM);
+    profile.as_object_mut().unwrap().remove("front_package");
+    profile["packages"] =
+        json!({"api":{"href":"https://acme.com/api.actr","sha256":"ab".repeat(32),"type":PRIMARY}});
+    profile["service_caller"] = json!(WORKER);
+    let mut auth = Authorization {
+        package_ref: "api".into(),
+        package_digest: "ab".repeat(32),
+        profile_sequence: 1,
+        actr_type: PRIMARY.into(),
+        manifest_digest: vec![9; 32],
+        actr_public_key: None,
+        document: profile.to_string(),
+        active: true,
+    };
+    assert_eq!(
+        auth.allowed_sources(REALM).unwrap(),
+        BTreeSet::from([WORKER.into()])
+    );
+    for caller in [json!("*"), json!(PRIMARY), Value::Null] {
+        profile["service_caller"] = caller;
+        auth.document = profile.to_string();
+        assert!(auth.allowed_sources(REALM).is_err());
+    }
+}
+
+#[test]
 fn signed_selection_limits_service_authority_to_unambiguous_direct_edges() {
     let mut auth = Authorization {
         package_ref: "api".into(),

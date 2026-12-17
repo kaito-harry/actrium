@@ -285,6 +285,7 @@ mod tests {
         let mut selection = AppPackageSelection {
             primary_package: "source".into(),
             front_package: "front".into(),
+            service_caller: None,
             packages: manifests
                 .iter()
                 .map(|(name, manifest)| {

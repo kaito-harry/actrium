@@ -40,8 +40,33 @@ pub enum PackageSelectionChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPackageSelection {
     pub primary_package: String,
+    /// Omitted only for an independently deployed, digest-pinned Service.
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "front_name"
+    )]
     pub front_package: String,
+    /// Exact same-Realm Actor type allowed to call a standalone Service.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_caller"
+    )]
+    pub service_caller: Option<String>,
     pub packages: BTreeMap<String, AppProfilePackage>,
+}
+
+fn present_caller<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn front_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let name = String::deserialize(d)?;
+    if name.is_empty() {
+        return Err(de::Error::custom("empty package reference"));
+    }
+    Ok(name)
 }
 
 impl AppPackageSelection {
@@ -66,6 +91,8 @@ impl AppPackageSelection {
             primary_package: Option<String>,
             #[serde(default, deserialize_with = "present")]
             front_package: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            service_caller: Option<String>,
             #[serde(default, deserialize_with = "package_map")]
             packages: Option<BTreeMap<String, AppProfilePackage>>,
         }
@@ -73,26 +100,80 @@ impl AppPackageSelection {
         match (
             fields.primary_package,
             fields.front_package,
+            fields.service_caller,
             fields.packages,
         ) {
-            (None, None, None) => Ok(None),
-            (Some(primary_package), Some(front_package), Some(packages)) => {
+            (None, None, None, None) => Ok(None),
+            (Some(primary_package), None, Some(caller), Some(packages)) => {
+                let selection = Self {
+                    primary_package,
+                    front_package: String::new(),
+                    service_caller: Some(caller),
+                    packages,
+                };
+                selection.primary_service().map_err(de::Error::custom)?;
+                Ok(Some(selection))
+            }
+            (Some(primary_package), Some(front_package), None, Some(packages))
+                if !front_package.is_empty() =>
+            {
                 let selection = Self {
                     primary_package,
                     front_package,
+                    service_caller: None,
                     packages,
                 };
                 selection.check().map_err(de::Error::custom)?;
                 Ok(Some(selection))
             }
             _ => Err(de::Error::custom(
-                "primary_package, front_package and packages must be supplied together",
+                "supply primary_package, packages and exactly one of front_package or service_caller",
             )),
+        }
+    }
+
+    /// Require a standalone, downloadable Service without any implicit dependencies.
+    pub fn primary_service(&self) -> Result<&AppProfilePackage, String> {
+        let p = self
+            .packages
+            .get(&self.primary_package)
+            .ok_or("missing primary service")?;
+        if !self.front_package.is_empty()
+            || self.packages.len() != 1
+            || !crate::uri::is_realm_id(&self.primary_package)
+            || p.local_path.is_some()
+            || !p.dependencies.is_empty()
+            || !p.sha256.bytes().any(|b| b != b'0')
+        {
+            return Err("expected one pinned service".into());
+        }
+        p.check()?;
+        let caller = self
+            .service_caller
+            .as_deref()
+            .ok_or("missing service caller")?;
+        let ty = crate::ActrType::from_string_repr(caller).map_err(|e| e.to_string())?;
+        ty.validate().map_err(|e| e.to_string())?;
+        if caller == p.r#type || caller.contains('*') || caller != ty.to_string_repr() {
+            return Err("invalid standalone caller".into());
+        }
+        Ok(p)
+    }
+
+    /// Resolve the primary package in a validated standalone or paired selection.
+    pub fn service(&self) -> Result<&AppProfilePackage, String> {
+        if self.front_package.is_empty() {
+            self.primary_service()
+        } else {
+            self.selected().map(|pair| pair.0)
         }
     }
 
     /// Resolve the Service and Front in that order.
     pub fn selected(&self) -> Result<(&AppProfilePackage, &AppProfilePackage), String> {
+        if self.service_caller.is_some() {
+            return Err("unexpected standalone caller in paired selection".into());
+        }
         let lookup = |name: &str| {
             self.packages
                 .get(name)
@@ -109,6 +190,9 @@ impl AppPackageSelection {
     }
 
     pub fn check(&self) -> Result<(), String> {
+        if self.front_package.is_empty() {
+            return self.primary_service().map(|_| ());
+        }
         if !(2..=32).contains(&self.packages.len()) {
             return Err("packages must contain 2 to 32 entries".into());
         }
@@ -160,6 +244,15 @@ impl AppPackageSelection {
     }
 
     pub fn check_successor(&self, next: &Self) -> Result<(), String> {
+        if self.front_package.is_empty() || next.front_package.is_empty() {
+            let old = self.primary_service()?;
+            let new = next.primary_service()?;
+            old.check_primary_successor(new)?;
+            if old.r#type == new.r#type && old.sha256 != new.sha256 {
+                return Err("changed digest for the same service version".into());
+            }
+            return Ok(());
+        }
         let (service, front) = self.selected()?;
         let (next_service, next_front) = next.selected()?;
         if !service.same_program(next_service)? && front.r#type == next_front.r#type {
@@ -189,6 +282,8 @@ impl AppPackageSelection {
     /// A Front release must preserve the primary Service and all packages
     /// reachable through its signed dependency selection.
     pub fn check_unchanged_service(&self, next: &Self) -> Result<(), String> {
+        self.selected()?;
+        next.selected()?;
         if let Some(package) = self.changed_service_package(next)? {
             return Err(format!(
                 "Service package {package} changed. Submit the complete selection with actr app update."
@@ -225,7 +320,7 @@ impl AppPackageSelection {
         if self == next {
             return Ok(None);
         }
-        if self.changed_service_package(next)?.is_some() {
+        if self.front_package.is_empty() || self.changed_service_package(next)?.is_some() {
             return Ok(Some(PackageSelectionChange::Service));
         }
         Ok(Some(PackageSelectionChange::Front))
@@ -259,6 +354,45 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn standalone_selection_is_complete_and_cannot_drop_a_required_peer() {
+        let pair = selection();
+        let mut single = pair.clone();
+        single.front_package.clear();
+        single.service_caller = Some("publisher.example/client@1.0.0".into());
+        single.packages.remove("front");
+        single.check().unwrap();
+        let v = serde_json::to_value(&single).unwrap();
+        assert!(v.get("front_package").is_none());
+        assert_eq!(
+            AppPackageSelection::deserialize_optional(v).unwrap(),
+            Some(single.clone())
+        );
+        assert!(single.selected().is_err());
+        for caller in [None, Some("*"), Some("publisher.example/service@1.0.0")] {
+            let mut broken = single.clone();
+            broken.service_caller = caller.map(str::to_owned);
+            assert!(broken.check().is_err());
+        }
+        assert!(pair.check_successor(&single).is_err());
+        assert!(single.check_successor(&pair).is_err());
+        assert!(pair.primary_service().is_err());
+        let mut changed = single.clone();
+        changed.packages.get_mut("service").unwrap().sha256 = "b".repeat(64);
+        assert!(single.check_successor(&changed).is_err());
+        let mut dependent = single.clone();
+        dependent
+            .packages
+            .get_mut("service")
+            .unwrap()
+            .dependencies
+            .insert("extra".into(), "service".into());
+        assert!(dependent.check().is_err());
+        let mut partial = pair;
+        partial.front_package.clear();
+        assert!(partial.check().is_err());
     }
 
     #[test]

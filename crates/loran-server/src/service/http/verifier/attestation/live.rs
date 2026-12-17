@@ -167,7 +167,8 @@ pub async fn router(settings: Settings) -> Result<Router> {
         )?
         .release();
     ensure!(
-        d.release == r.digest()?
+        d.service == r.service_id
+            && d.release == r.digest()?
             && d.expires_ms <= r.expires_ms
             && d.realm
                 .split_once('@')
@@ -189,13 +190,21 @@ pub async fn router(settings: Settings) -> Result<Router> {
             && decode_digest(&p.profile.reference_digest) == Some(d.reference),
         "inconsistent operator scope"
     );
-    profile::verified(
+    let approved_profile = profile::verified(
         &settings.identities,
         &settings.profile,
         d,
         &settings.profiles,
     )
     .await?;
+    ensure!(
+        approved_profile
+            .selection
+            .as_ref()
+            .and_then(|s| s.service_caller.as_ref())
+            == Some(&r.caller_type),
+        "caller scope differs from approved release"
+    );
     let slots = Slots::new(
         settings.asp.clone(),
         d.pool,

@@ -613,6 +613,15 @@ impl Store {
         name: String,
         input: NewService,
     ) -> Result<Service> {
+        self.configured_service_with_id(tx, name, input, Uuid::new_v4())
+    }
+    fn configured_service_with_id(
+        &self,
+        tx: &Transaction<'_>,
+        name: String,
+        input: NewService,
+        id: Uuid,
+    ) -> Result<Service> {
         let NewService {
             package,
             pool,
@@ -620,7 +629,7 @@ impl Store {
             configuration,
         } = input;
         validate_resources(resources)?;
-        let mut service = insert_service(tx, package, name)?;
+        let mut service = insert_service_with_id(tx, package, name, id)?;
         if !configuration.values.is_empty() || !configuration.terminals.is_empty() {
             service.workload_config = Some(self.workload_key()?.seal(
                 service.id,
@@ -1796,8 +1805,18 @@ fn request(tx: &Transaction<'_>, key: &str, fingerprint: &str) -> Result<Option<
 }
 
 fn insert_service(tx: &Transaction<'_>, package: Package, name: String) -> Result<Service> {
+    insert_service_with_id(tx, package, name, Uuid::new_v4())
+}
+
+fn insert_service_with_id(
+    tx: &Transaction<'_>,
+    package: Package,
+    name: String,
+    id: Uuid,
+) -> Result<Service> {
+    ensure!(!id.is_nil(), "invalid service identity");
     let service = Service {
-        id: Uuid::new_v4(),
+        id,
         inline_operation: None,
         name,
         prepared_resources: Some(Resources::for_profile(&package.profile)),
@@ -1830,7 +1849,8 @@ fn initialize_service(
     open: bool,
 ) -> Result<Operation> {
     ensure!(
-        service.package.front.is_some(),
+        service.package.front.is_some()
+            || (!open && Store::verified_local_selection(tx, service, domain)?.is_some()),
         "select a matching Front before initialization"
     );
     check_pool(

@@ -22,6 +22,15 @@ impl VerificationReport {
                 "The package verifier returned another selection.".into(),
             ));
         }
+        if selection.front_package.is_empty() {
+            selection.primary_service().map_err(ProfileError::Invalid)?;
+            if !matches!(release, PackageRelease::Service(_)) || self.front.is_some() {
+                return Err(ProfileError::Invalid(
+                    "unexpected standalone package report".into(),
+                ));
+            }
+            return Ok(());
+        }
         if matches!(release, PackageRelease::Service(_)) && self.front.is_none() {
             // The CLI validates a local Front declaration and its Publisher key.
             // The Host verifies the archive after the user grants file access.

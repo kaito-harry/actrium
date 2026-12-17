@@ -59,7 +59,7 @@ pub struct FetchArgs {
 /// Validate selected archives and optionally check a deployed Service.
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// JSON file with primary_package, front_package and the complete packages map
+    /// JSON file with a complete package selection
     #[arg(long, value_name = "FILE")]
     pub selection: PathBuf,
     /// Directory for verified archives and Publisher trust pins
@@ -514,6 +514,7 @@ where
         .context("missing active selection")?;
     let roots = [&selection.primary_package, &selection.front_package]
         .into_iter()
+        .filter(|name| !name.is_empty())
         .chain(&args.additional)
         .cloned()
         .collect();
@@ -565,13 +566,16 @@ where
         args.probe_realm.is_some() == probe.is_some(),
         "readiness checks require --probe-realm, --probe-config and --probe-route together"
     );
-    let (_, front) = selection.selected().map_err(anyhow::Error::msg)?;
+    let local = selection
+        .packages
+        .get(&selection.front_package)
+        .is_some_and(|p| p.local_path.is_some());
     ensure!(
-        args.local_front.is_none() || front.local_path.is_some(),
+        args.local_front.is_none() || local,
         "--local-front requires a selected Front with local_path"
     );
     ensure!(
-        probe.is_none() || front.local_path.is_none() || args.local_front.is_some(),
+        probe.is_none() || !local || args.local_front.is_some(),
         "a readiness probe for a local Front requires --local-front FILE"
     );
     std::fs::create_dir_all(&args.output)?;
@@ -740,9 +744,14 @@ where
             json!({"source":source,"alias":alias,"required":declared.required,"target":target,"status":status})
         })
     }).collect();
-    Ok(
-        json!({"primary_package":selection.primary_package,"front_package":selection.front_package,"service":files[&selection.primary_package],"front":files.get(&selection.front_package),"packages":files,"dependencies":dependencies,"privacy_contract_sha256":privacy_contract}),
-    )
+    let mut report = json!({"primary_package":selection.primary_package,"service":files[&selection.primary_package],"packages":files,"dependencies":dependencies,"privacy_contract_sha256":privacy_contract});
+    if let Some(caller) = &selection.service_caller {
+        report["service_caller"] = json!(caller);
+    } else {
+        report["front_package"] = json!(selection.front_package);
+        report["front"] = json!(files.get(&selection.front_package));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

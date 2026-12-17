@@ -13,7 +13,6 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -34,7 +33,6 @@ pub struct Preparation {
     pub approval: SignedRelease,
     pub manifest: String,
     pub manifest_signature: String,
-    pub front: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,7 +54,6 @@ impl Policy {
             r.policy == actr_protocol::verifier::compute::POLICY_VERSION
                 && r.policy == self.policy
                 && r.hardware_profile_sha256 == hex::encode(self.hardware_profile)
-                && input.front.len() <= 22_369_624
                 && input.manifest.len() <= actr_pack::MAX_REGISTRATION_MANIFEST_BYTES
                 && input.manifest_signature.len() == 128,
             "local release outside approved policy"
@@ -64,7 +61,6 @@ impl Policy {
         checked.verify_metadata(
             input.manifest.as_bytes(),
             &hex::decode(input.manifest_signature)?,
-            &STANDARD.decode(input.front)?,
         )?;
         let pool = store
             .pools()?
@@ -108,6 +104,8 @@ async fn prepare(
 pub fn management_router(store: Arc<Store>, policy: Policy) -> Router {
     Router::new()
         .route("/services/local", post(prepare))
-        .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(
+            2 * actr_pack::MAX_REGISTRATION_MANIFEST_BYTES + 65536,
+        ))
         .with_state(LocalState { store, policy })
 }

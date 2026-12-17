@@ -1130,10 +1130,12 @@ fn service_order<'a, T>(
     services: &'a BTreeMap<String, T>,
 ) -> Result<Vec<&'a str>> {
     ensure!(
-        selection.packages.contains_key(&selection.front_package)
+        (selection.packages.contains_key(&selection.front_package)
+            || selection.primary_service().is_ok())
             && services.contains_key(&selection.primary_package)
             && !services.contains_key(&selection.front_package)
-            && services.len() + 1 == selection.packages.len(),
+            && services.len() + usize::from(!selection.front_package.is_empty())
+                == selection.packages.len(),
         "select one Service for each Service package in the template"
     );
     for (name, package) in &selection.packages {

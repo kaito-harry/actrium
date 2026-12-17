@@ -197,31 +197,51 @@ impl Loran {
             .application
             .as_ref()
             .and_then(|app| app.signed_profile.as_ref());
+        let local = store.local_selection(service, &self.provider)?;
+        if local.is_some() {
+            ensure!(
+                !open && service.package.front.is_none() && service.application.is_none(),
+                "invalid pool-local selection"
+            );
+        }
         let (profile, signed_profile) = if let Some(document) = signed {
             (self.verify_profile(document, realm)?, document.clone())
         } else {
-            let front_artifact = service
-                .package
-                .front
-                .as_ref()
-                .context("standalone Realm creation requires a matching Front")?;
             let service_package = self.package(&service.package.service)?;
-            let mut front = self.package(front_artifact)?;
-            front["dependencies"] = json!({"service":"echo"});
+            let mut selection =
+                json!({"primary_package":"echo","packages":{"echo":service_package}});
+            let mut template = Sha256::new();
+            template.update(service.package.service.sha256.as_bytes());
+            if let Some(approval) = &local {
+                selection["service_caller"] = json!(approval.caller);
+                template.update(approval.caller.as_bytes());
+            } else {
+                let artifact = service
+                    .package
+                    .front
+                    .as_ref()
+                    .context("missing paired package")?;
+                let mut front = self.package(artifact)?;
+                front["dependencies"] = json!({"service":"echo"});
+                selection["front_package"] = json!("front");
+                selection["packages"]["front"] = front;
+                template.update(artifact.sha256.as_bytes());
+            }
             match self.profile(realm, &token).await? {
                 Some(profile) => profile,
                 None => {
-                    let mut template = Sha256::new();
-                    template.update(service.package.service.sha256.as_bytes());
-                    template.update(front_artifact.sha256.as_bytes());
                     let template_id = format!("asp-{}", hex::encode(&template.finalize()[..20]));
-                    let response = self.client.post(self.admin_url(&["apps"])?).bearer_auth(&token)
-                        .json(&json!({
-                            "app_id":realm, "display_name":service.name, "policy":{"membership":membership.as_str()},
-                            "application_template_id":template_id,
-                            "primary_package":"echo", "front_package":"front",
-                            "packages":{"echo":service_package,"front":front},
-                        })).send().await?;
+                    selection["app_id"] = json!(realm);
+                    selection["display_name"] = json!(service.name);
+                    selection["policy"] = json!({"membership":membership.as_str()});
+                    selection["application_template_id"] = json!(template_id);
+                    let response = self
+                        .client
+                        .post(self.admin_url(&["apps"])?)
+                        .bearer_auth(&token)
+                        .json(&selection)
+                        .send()
+                        .await?;
                     let created = require_success(response, "create Realm").await?;
                     if !open {
                         if let Some(invite) = created["owner_invite"].as_str() {
@@ -246,6 +266,13 @@ impl Loran {
             .selection
             .as_ref()
             .context("Realm Profile has no package selection")?;
+        if let Some(approval) = &local {
+            ensure!(
+                selection.service_caller.as_ref() == Some(&approval.caller),
+                "different caller ACL in Realm"
+            );
+            selection.primary_service().map_err(anyhow::Error::msg)?;
+        }
         let (package_ref, package) = selection
             .packages
             .iter()
@@ -304,21 +331,20 @@ impl Loran {
                 }
             }
             let key = store.service_key(service.id)?;
-            let manifest_digest =
-                if let Some(digest) = store.local_manifest_digest(service, &self.provider)? {
-                    digest
-                } else {
-                    let package_path = catalog.path(&service.package.service.sha256)?;
-                    let package_profile = service.package.profile.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::catalog::service_manifest_digest_from_path(
-                            &package_path,
-                            &package_profile,
-                        )
-                    })
-                    .await
-                    .context("manifest digest task failed")??
-                };
+            let manifest_digest = if let Some(approval) = local {
+                approval.manifest
+            } else {
+                let package_path = catalog.path(&service.package.service.sha256)?;
+                let package_profile = service.package.profile.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::catalog::service_manifest_digest_from_path(
+                        &package_path,
+                        &package_profile,
+                    )
+                })
+                .await
+                .context("manifest digest task failed")??
+            };
             let response = self
                 .client
                 .post(self.admin_url(&["apps", realm, "managed-service-client"])?)

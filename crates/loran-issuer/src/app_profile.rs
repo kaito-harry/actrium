@@ -672,7 +672,12 @@ impl AppProfiles {
         }
         if let Some(selection) = selection {
             document["primary_package"] = json!(selection.primary_package);
-            document["front_package"] = json!(selection.front_package);
+            if !selection.front_package.is_empty() {
+                document["front_package"] = json!(selection.front_package);
+            }
+            if let Some(caller) = selection.service_caller {
+                document["service_caller"] = json!(caller);
+            }
             document["packages"] = json!(selection.packages);
         }
         Ok(document)

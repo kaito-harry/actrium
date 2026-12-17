@@ -111,7 +111,7 @@ pub struct HardwareFacts {
 
 /// Construct from live ASP state, the current signed App Profile, approved
 /// hardware references and independently pinned deployment configuration.
-/// The signed release digest includes both Service and Front identities.
+/// The signed release digest includes the Service and its RPC contract.
 #[derive(Clone)]
 pub struct Policy {
     pub pool_id: Uuid,
@@ -175,6 +175,7 @@ impl Policy {
         if r.policy != POLICY_VERSION
             || !r.public_only
             || r.pool_id != self.pool_id
+            || r.service_id != self.service_id
             || !(r.issued_ms..r.expires_ms).contains(&now)
             || r.digest().map_err(|_| ProviderError::Denied)? != self.release_digest
             || decode_digest(&r.hardware_profile_sha256) != Some(profile)
@@ -386,6 +387,7 @@ mod tests {
         let release = Release {
             audience: TEST.into(),
             pool_id: Uuid::from_u128(4),
+            service_id: Uuid::from_u128(5),
             issued_ms: now - 1000,
             expires_ms: now + 300_000,
             policy: POLICY_VERSION.into(),
@@ -394,7 +396,7 @@ mod tests {
                 name: "demo".into(),
                 profile: "actr.container/1".into(),
                 service: artifact("model", [4; 32]),
-                front: Some(artifact("front", [5; 32])),
+                front: None,
                 publisher_id: None,
             },
             size: 50,
@@ -405,6 +407,8 @@ mod tests {
             },
             manifest_sha256: hex::encode([6; 32]),
             oci_sha256: hex::encode([7; 32]),
+            rpc_sha256: hex::encode([9; 32]),
+            caller_type: "example.org/client@1.0.0".into(),
             model_sha256: hex::encode([8; 32]),
             hardware_profile_sha256: hex::encode(profile.digest().unwrap()),
         };

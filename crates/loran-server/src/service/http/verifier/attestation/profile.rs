@@ -95,9 +95,8 @@ async fn verify_current(
         .as_ref()
         .context("missing protected package selection")?;
     selection.check().map_err(anyhow::Error::msg)?;
-    let (service, front) = selection.selected().map_err(anyhow::Error::msg)?;
+    let service = selection.primary_service().map_err(anyhow::Error::msg)?;
     let archive = hex::encode(deployment.archive);
-    let front_hash = front.fixed_digest().context("unbound Front")?;
     ensure!(
         service.fixed_digest() == Some(archive.as_str()),
         "unapproved Service selection"
@@ -112,15 +111,12 @@ async fn verify_current(
            AND (r.expires_at IS NULL OR r.expires_at>unixepoch())
          JOIN realm_issuer_key i ON i.realm=p.realm AND i.state='current'
          JOIN realm_package_digest s ON s.realm=p.realm AND s.actr_type=?3 AND s.sha256=?4
-         JOIN realm_package_digest f ON f.realm=p.realm AND f.actr_type=?5 AND f.sha256=?6
          WHERE p.realm=?1 AND p.sequence=?2",
     )
     .bind(&deployment.realm)
     .bind(i64::try_from(profile.sequence)?)
     .bind(&service.r#type)
     .bind(archive)
-    .bind(&front.r#type)
-    .bind(front_hash)
     .fetch_optional(pool)
     .await?
     .context("inactive Realm, superseded Profile or unpinned release")?;
@@ -150,7 +146,6 @@ mod tests {
 
     const ISSUER: &str = "https://provider.example/issuer";
     const SERVICE: &str = "example.org/service@1.0.0";
-    const FRONT: &str = "example.org/front@1.0.0";
 
     struct Fixture {
         pool: SqlitePool,
@@ -185,10 +180,9 @@ mod tests {
                 "issuer":{"url":ISSUER,"keys":[{"id":"3","algorithm":"Ed25519","public_key":issuer,"status":"active"}]},
                 "provider":{"id":TEST,"signaling":[],"ice":[]},
                 "policy":{"membership":"invite-only"},"issued_at":"2026-01-01T00:00:00Z",
-                "primary_package":"service","front_package":"front",
+                "primary_package":"service","service_caller":"example.org/client@1.0.0",
                 "packages":{
-                    "service":{"type":SERVICE,"href":"https://provider.example/service.actr","sha256":hex::encode([8;32])},
-                    "front":{"type":FRONT,"href":"https://provider.example/front.actr","sha256":hex::encode([9;32])}
+                    "service":{"type":SERVICE,"href":"https://provider.example/service.actr","sha256":hex::encode([8;32])}
                 },
                 "x-extra":{"version":11}
             });
@@ -239,11 +233,11 @@ mod tests {
                 .bind(issuer)
                 .execute(&pool)
                 .await?;
-            for (ty, sha) in [(SERVICE, [8; 32]), (FRONT, [9; 32])] {
+            {
                 sqlx::query("INSERT INTO realm_package_digest VALUES (?,?,?)")
                     .bind(&realm)
-                    .bind(ty)
-                    .bind(hex::encode(sha))
+                    .bind(SERVICE)
+                    .bind(hex::encode([8; 32]))
                     .execute(&pool)
                     .await?;
             }
@@ -273,7 +267,7 @@ mod tests {
             "UPDATE realm_profile SET digest='untrusted'",
             "UPDATE realm_issuer_key SET state='next'",
             "UPDATE realm_issuer_key SET public_key='wrong'",
-            "DELETE FROM realm_package_digest WHERE actr_type LIKE '%front%'",
+            "DELETE FROM realm_package_digest WHERE actr_type LIKE '%service%'",
             "UPDATE realm_package_digest SET sha256='changed' WHERE actr_type LIKE '%service%'",
         ] {
             let f = Fixture::new().await?;

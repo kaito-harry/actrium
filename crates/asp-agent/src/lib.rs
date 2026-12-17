@@ -2360,7 +2360,7 @@ async fn workload(
         );
         let (reference, package) = matches[0];
         if deployment.generate_peer_acl {
-            let peers: BTreeSet<_> = selection
+            let mut peers: BTreeSet<_> = selection
                 .packages
                 .iter()
                 .filter(|(peer, entry)| {
@@ -2373,6 +2373,14 @@ async fn workload(
                 })
                 .map(|(_, entry)| &entry.r#type)
                 .collect();
+            if let Some(caller) = &selection.service_caller {
+                selection.primary_service().map_err(anyhow::Error::msg)?;
+                ensure!(
+                    peers.is_empty() && !deployment.open_join,
+                    "mixed standalone peer ACL"
+                );
+                peers.insert(caller);
+            }
             acl = Some(json!({"rules": peers.into_iter().map(|peer| {
                 json!({"permission":"allow","type":peer,"realm":"self"})
             }).collect::<Vec<_>>() }));

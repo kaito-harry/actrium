@@ -660,7 +660,7 @@ impl AppProfile {
                 .map_err(AppProfileError::Invalid)?;
         }
         if let (Some(previous), Some(next)) = (&self.stored_primary, &candidate.selection) {
-            let primary = next.selected().map_err(AppProfileError::Invalid)?.0;
+            let primary = next.service().map_err(AppProfileError::Invalid)?;
             previous
                 .check_primary_successor(primary)
                 .map_err(AppProfileError::Invalid)?;
@@ -698,7 +698,7 @@ impl AppProfile {
             && self.stored_primary.is_none()
             && self.app.status == AppStatus::Active
         {
-            return Err("active Realm needs primary_package, front_package and packages".into());
+            return Err("active Realm needs a complete package selection".into());
         }
         if let Some(verifier) = &self.verifier {
             verifier.validate()?;
