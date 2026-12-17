@@ -29,3 +29,28 @@ test('iOS read-only previews do not echo to the Guest or consume edit revisions'
     await act(async () => { renderer?.unmount(); });
   }
 });
+
+test('a new blur request blurs the native input once without replacing its ref', async () => {
+  const blur = mock(() => {});
+  const ref = React.createRef<React.ComponentRef<typeof NativeTextInput>>();
+  const input = (blurRequest?: number) => <TextInput ref={ref} blurRequest={blurRequest} />;
+  let renderer: ReturnType<typeof create> | undefined;
+  try {
+    await act(async () => { renderer = create(input(), { createNodeMock: () => ({ blur }) }); });
+    expect(ref.current?.blur).toBe(blur);
+    expect(blur).not.toHaveBeenCalled();
+    await act(async () => { renderer!.update(input(1)); });
+    expect(blur).toHaveBeenCalledTimes(1);
+    await act(async () => { renderer!.update(input(1)); });
+    await act(async () => { renderer!.update(input()); });
+    await act(async () => { renderer!.update(input(1)); });
+    await act(async () => { renderer!.update(input(0)); });
+    await act(async () => { renderer!.update(input(1.5)); });
+    expect(blur).toHaveBeenCalledTimes(1);
+    await act(async () => { renderer!.update(input(2)); });
+    expect(blur).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => { renderer?.unmount(); });
+  }
+  expect(ref.current).toBeNull();
+});

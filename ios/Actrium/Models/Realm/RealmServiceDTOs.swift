@@ -53,7 +53,8 @@ struct RealmServiceCall: Equatable, Sendable {
 }
 
 /// A structured Service call failure, safe to deliver to the guest.
-struct RealmServiceFailure: Error, Equatable, Sendable {
+/// `Codable` because `RealmDiscoveryReply` carries it as a failure payload.
+struct RealmServiceFailure: Error, Equatable, Sendable, Codable {
     let code: String
     let message: String
     let details: [String: String]?

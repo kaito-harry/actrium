@@ -7,7 +7,6 @@ import React
 /// identical, but the bindings run in this process, so calls hop straight to
 /// `RealmServiceBindings` instead of crossing XPC.
 ///
-/// Not ported from the macOS module: ACTR Discovery (`discover`).
 @objc(RealmService)
 final class RealmService: RCTEventEmitter {
     private struct WeakModuleReference {
@@ -119,7 +118,7 @@ final class RealmService: RCTEventEmitter {
     }
 
     override func supportedEvents() -> [String] {
-        ["realmServiceEvent"]
+        ["realmServiceEvent", "realmDiscoveryProgress"]
     }
 
     // MARK: - Bridge methods
@@ -237,6 +236,142 @@ final class RealmService: RCTEventEmitter {
                 reject("realm_service_call_failed", failure.message, failure)
             } catch {
                 reject("realm_service_call_failed", error.localizedDescription, error)
+            }
+        }
+    }
+
+    // MARK: - ACTR Discovery
+
+    @objc(listDiscoveryTabs:resolver:rejecter:)
+    func listDiscoveryTabs(
+        _ tabId: String,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        requestDiscovery(tabId, operation: .listTabs, resolve: resolve, reject: reject)
+    }
+
+    @objc(discover:sourceTabId:sourceBindingId:requestId:resolver:rejecter:)
+    func discover(
+        _ tabId: String,
+        sourceTabId: String,
+        sourceBindingId: String,
+        requestId: NSNumber,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let source = UUID(uuidString: sourceTabId), let binding = UUID(uuidString: sourceBindingId) else {
+            reject("invalid_discovery_source", "The selected Realm tab or Front ID is invalid.", nil)
+            return
+        }
+        requestDiscovery(
+            tabId, operation: .discover(sourceTabId: source, sourceBindingId: binding),
+            progressId: requestId, resolve: resolve, reject: reject
+        )
+    }
+
+    @objc(getApplicationAssurance:resolver:rejecter:)
+    func getApplicationAssurance(
+        _ input: NSDictionary,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let source = Self.assuranceScope(input) else {
+            reject("invalid_discovery_source", "The Discovery scope is invalid.", nil)
+            return
+        }
+        requestDiscovery(
+            source.tabId.uuidString, operation: .getApplicationAssurance(scope: source),
+            resolve: resolve, reject: reject
+        )
+    }
+
+    @objc(queryActrAssuranceDetail:resolver:rejecter:)
+    func queryActrAssuranceDetail(
+        _ input: NSDictionary,
+        resolver resolve: @escaping RCTPromiseResolveBlock,
+        rejecter reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let source = Self.assuranceScope(input),
+              let review = input["reviewId"] as? String, let reviewId = UUID(uuidString: review),
+              let actrId = input["actrId"] as? String, let digest = input["expectedStateDigestHex"] as? String else {
+            reject("invalid_discovery_source", "The selected Actr assurance is invalid.", nil)
+            return
+        }
+        requestDiscovery(
+            source.tabId.uuidString,
+            operation: .queryActrAssuranceDetail(
+                scope: source, reviewId: reviewId, actrId: actrId, expectedStateDigestHex: digest
+            ),
+            resolve: resolve, reject: reject
+        )
+    }
+
+    private static func assuranceScope(_ input: NSDictionary) -> RealmDiscoveryAssuranceScope? {
+        guard let data = try? JSONSerialization.data(withJSONObject: input) else { return nil }
+        return try? JSONDecoder().decode(RealmDiscoveryAssuranceScope.self, from: data)
+    }
+
+    private static func assuranceObject(_ value: some Encodable) -> Any? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func discoveryProgress(_ update: RealmDiscoveryProgress) -> [String: Any] {
+        switch update {
+        case .profile(let snapshot):
+            return ["kind": "profile", "snapshot": assuranceObject(snapshot) ?? NSNull()]
+        case .connected(let connection):
+            return ["kind": "connected", "connection": assuranceObject(connection) ?? NSNull()]
+        case .instances(let instances):
+            return ["kind": "instances", "instances": assuranceObject(instances) ?? NSNull()]
+        }
+    }
+
+    private func requestDiscovery(
+        _ tabId: String, operation: RealmDiscoveryRequest.Operation,
+        progressId: NSNumber? = nil,
+        resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+    ) {
+        guard let tabUUID = UUID(uuidString: tabId) else {
+            reject("discovery_tab_unavailable", "The ACTR Discovery tab is unavailable.", nil)
+            return
+        }
+        let request = RealmDiscoveryRequest(id: UUID(), operation: operation)
+        let progress = progressId?.intValue
+        Task { @MainActor [weak self] in
+            do {
+                let reply = try await RealmServiceBindings.shared.discoveryReply(for: request, from: tabUUID) {
+                    update in
+                    guard let self, let progress, self.hasListeners else { return }
+                    self.sendEvent(withName: "realmDiscoveryProgress", body: [
+                        "requestId": progress, "update": Self.discoveryProgress(update),
+                    ])
+                }
+                switch reply.payload {
+                case .tabs(let tabs):
+                    resolve(tabs.map {
+                        [
+                            "tabId": $0.tabId.uuidString,
+                            "bindingId": $0.bindingId.uuidString,
+                            "title": $0.title,
+                            "realm": $0.realm,
+                        ]
+                    })
+                case .snapshot(let snapshot):
+                    resolve(Self.assuranceObject(snapshot))
+                case .assurance(let review):
+                    resolve(Self.assuranceObject(review))
+                case .assuranceDetail(let detail):
+                    resolve(Self.assuranceObject(detail))
+                case .progress:
+                    // Progress is delivered through the publish closure above.
+                    break
+                case .failure(let failure):
+                    reject(failure.code, failure.message, nil)
+                }
+            } catch {
+                reject("realm_discovery_failed", error.localizedDescription, error)
             }
         }
     }

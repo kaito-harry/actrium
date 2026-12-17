@@ -736,6 +736,8 @@ export interface TextInputProps extends BaseProps {
   onBlur?: () => void;
   onSubmitEditing?: () => void;
   submitBehavior?: 'submit' | 'blurAndSubmit' | 'newline';
+  /** Increment this positive integer to blur the input once per request. */
+  blurRequest?: number;
   multiline?: boolean;
   numberOfLines?: number;
   maxLength?: number;

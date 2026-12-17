@@ -25,6 +25,8 @@ export interface TextInputProps {
   onBlur?: () => void;
   onSubmitEditing?: () => void;
   submitBehavior?: 'submit' | 'blurAndSubmit' | 'newline';
+  /** Increment this positive integer to blur the input once per request. */
+  blurRequest?: number;
   /** React Native Windows host props. */
   submitKeyEvents?: readonly { code: string }[];
   enableFocusRing?: boolean;
@@ -69,6 +71,7 @@ export const TextInput = React.forwardRef<
       onBlur,
       onSubmitEditing,
       submitBehavior,
+      blurRequest,
       submitKeyEvents,
       enableFocusRing,
       style,
@@ -89,6 +92,27 @@ export const TextInput = React.forwardRef<
     },
     ref
   ) => {
+    const nativeRef = React.useRef<React.ComponentRef<typeof RNTextInput>>(null);
+    const attachNativeRef = React.useCallback(
+      (input: React.ComponentRef<typeof RNTextInput> | null) => {
+        nativeRef.current = input;
+        if (typeof ref === 'function') ref(input);
+        else if (ref) ref.current = input;
+      },
+      [ref]
+    );
+    const lastRequest = React.useRef(0);
+    React.useLayoutEffect(() => {
+      if (
+        blurRequest === undefined ||
+        !Number.isSafeInteger(blurRequest) ||
+        blurRequest <= lastRequest.current
+      ) {
+        return;
+      }
+      lastRequest.current = blurRequest;
+      nativeRef.current?.blur();
+    }, [blurRequest]);
     const sync = getTextInputSync(__keelTextInput);
     const { value: displayedValue, recordEdit } = useTextInputValue(
       value,
@@ -116,7 +140,7 @@ export const TextInput = React.forwardRef<
     return (
       <RNTextInput
         {...windowsProps}
-        ref={ref}
+        ref={attachNativeRef}
         value={displayedValue}
         defaultValue={defaultValue}
         placeholder={placeholder}

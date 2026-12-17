@@ -276,7 +276,7 @@ struct SingleTabRootRepresentable: UIViewRepresentable {
                         bookmarks: viewModel.bookmarks
                     )
                 ) { _, new in new }
-            case .login, .settings, .globalSearch:
+            case .login, .settings, .globalSearch, .actrDiscovery:
                 break
             }
         } else {

@@ -96,7 +96,7 @@ enum Mode {
     },
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Default)]
 struct WorkloadFuelArgs {
     /// Set a fixed fuel budget for this Workload.
     #[arg(long)]
@@ -2326,6 +2326,7 @@ async fn workload(
         mut deployment,
     } = runtime_deployment;
     let mut acl = None;
+    let mut verifier = None;
     ensure!(
         !deployment.generate_peer_acl || deployment.realm_profile.is_some(),
         "peer ACL generation requires a signed Realm Profile"
@@ -2415,6 +2416,12 @@ async fn workload(
             .collect();
         deployment.service_href = package.href.clone();
         deployment.open_join = profile.policy.membership == MembershipMode::Open;
+        verifier = profile
+            .verifier
+            .map(|config| actr_protocol::verifier::VerifierBinding {
+                config,
+                profile_sequence: profile.sequence,
+            });
     }
     fs::create_dir_all(state)?;
     let lock = fs::OpenOptions::new()
@@ -2488,6 +2495,11 @@ async fn workload(
         );
         private_write(&key_path, contents.as_bytes())?;
         config["deployment"]["realm_client_key"] = serde_json::to_value(key_path)?;
+        // Open Join fetches its own signed Profile in actr run. Invited Services
+        // use the Profile that the ASP verified for this deployment.
+        if let Some(binding) = verifier {
+            config["verifier"] = serde_json::to_value(binding)?;
+        }
     }
     if let Some((mut template, oci)) = oci_settings {
         template.insert(
@@ -2908,6 +2920,88 @@ mod tests {
             format!("https://localhost:{}", address.port()),
             server,
         )
+    }
+
+    #[tokio::test]
+    async fn invited_workload_projects_the_profile_verifier_into_actr_toml() -> Result<()> {
+        use actr_protocol::realm_membership::RealmClientKeyFile;
+
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let cache = state.join("packages");
+        fs::create_dir_all(&cache)?;
+        let (bytes, artifact) = native_package("1.0.0");
+        fs::write(cache.join(format!("{}.actr", artifact.sha256)), bytes)?;
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../contracts/actr/test-vectors/app-profile.json"
+        ))?;
+        let mut profile = vectors["profiles"]["active"]["document"].clone();
+        profile["packages"]["notes"]["sha256"] = json!(artifact.sha256);
+        profile["packages"]["notes"]["type"] = json!(artifact.actor_type);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[13; 32]);
+        let member = RealmClientKeyFile::new(
+            profile["app"]["name"].as_str().unwrap(),
+            profile["provider"]["id"].as_str().unwrap(),
+            profile["issuer"]["url"].as_str().unwrap(),
+            &key,
+        );
+        private_write(
+            &dir.path().join("realm-client.json"),
+            &serde_json::to_vec(&member)?,
+        )?;
+        let verifier = json!({
+            "url": "https://provider.example/verifier/v1",
+            "public_key": hex::encode(key.verifying_key().to_bytes()),
+            "policy_digest": "ab".repeat(32),
+        });
+        for (membership, enabled) in [
+            ("invite-only", true),
+            ("invite-only", false),
+            ("open", true),
+        ] {
+            profile["policy"]["membership"] = json!(membership);
+            if enabled {
+                profile["verifier"] = verifier.clone();
+            } else {
+                profile.as_object_mut().unwrap().remove("verifier");
+            }
+            let deployment = serde_json::from_value(json!({
+                "realm": member.realm, "realm_profile": profile.to_string(),
+                "profile_sequence": profile["sequence"], "open_join": false,
+                "package": {"name": "echo", "profile": "actr.native/1", "service": artifact},
+                "signaling": "", "issuer": "", "ice_urls": [], "service_href": "",
+                "cpu_millis": 500, "memory_bytes": 536870912, "storage_bytes": 1073741824,
+            }))?;
+            // Stop at exec, after the real workload path writes the config.
+            let err = workload(
+                deployment,
+                &state,
+                &dir.path().join("missing-actr"),
+                dir.path(),
+                false,
+                state.join("ready"),
+                WorkloadFuelArgs::default(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            let config: actr_config::RuntimeRawConfig =
+                toml::from_str(&fs::read_to_string(state.join("actr.toml"))?)?;
+            if enabled && membership == "invite-only" {
+                let binding = config.verifier.unwrap();
+                assert_eq!(serde_json::to_value(binding.config)?, verifier);
+                assert_eq!(
+                    binding.profile_sequence,
+                    profile["sequence"].as_u64().unwrap()
+                );
+            } else {
+                assert!(config.verifier.is_none());
+            }
+        }
+        Ok(())
     }
 
     async fn package_server(

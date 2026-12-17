@@ -16,6 +16,7 @@ enum SystemTabType: String, Codable {
     case login
     case settings
     case globalSearch
+    case actrDiscovery
 
     var title: String {
         switch self {
@@ -24,6 +25,7 @@ enum SystemTabType: String, Codable {
         case .login: return "Login"
         case .settings: return "Settings"
         case .globalSearch: return "Search"
+        case .actrDiscovery: return "ACTR Discovery"
         }
     }
 
@@ -34,6 +36,7 @@ enum SystemTabType: String, Codable {
         case .login: return "lock"
         case .settings: return "gearshape"
         case .globalSearch: return "magnifyingglass"
+        case .actrDiscovery: return "point.3.connected.trianglepath.dotted"
         }
     }
 
@@ -45,6 +48,7 @@ enum SystemTabType: String, Codable {
         case .login: path = "login"
         case .settings: path = "settings"
         case .globalSearch: path = "globalSearch"
+        case .actrDiscovery: path = "actr-discovery"
         }
         return URL(string: "about:\(path)")!
     }
@@ -53,7 +57,7 @@ enum SystemTabType: String, Codable {
     /// URL (like macOS). Settings and global search stay on the iPad overlay path.
     var isTabBacked: Bool {
         switch self {
-        case .history, .bookmarks, .login: return true
+        case .history, .bookmarks, .login, .actrDiscovery: return true
         case .settings, .globalSearch: return false
         }
     }
@@ -86,6 +90,7 @@ enum SystemTabType: String, Codable {
         case "login": return .login
         case "settings": return .settings
         case "globalsearch": return .globalSearch
+        case "actr-discovery": return .actrDiscovery
         default: return nil
         }
     }

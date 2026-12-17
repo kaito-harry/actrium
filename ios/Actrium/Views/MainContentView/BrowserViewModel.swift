@@ -256,6 +256,8 @@ class BrowserViewModel: ObservableObject {
                 event, tabId: session.tabId.uuidString, windowId: session.windowId?.uuidString
             )
         }
+        // ACTR Discovery enumerates every open tab to build its Realm list.
+        RealmServiceBindings.shared.openTabs = { BrowserViewModel.liveInstances.allObjects.flatMap(\.tabs) }
 
         // First, try to load persisted tabs
         loadPersistedTabGroups()

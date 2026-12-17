@@ -63,4 +63,23 @@ RCT_EXTERN_REMAP_METHOD(unsubscribeServiceEventsInWindow,
                  windowId:(NSString *)windowId
                  subscriptionId:(NSString *)subscriptionId)
 
+RCT_EXTERN_METHOD(listDiscoveryTabs:(NSString *)tabId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(discover:(NSString *)tabId
+                  sourceTabId:(NSString *)sourceTabId
+                  sourceBindingId:(NSString *)sourceBindingId
+                  requestId:(nonnull NSNumber *)requestId
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(getApplicationAssurance:(NSDictionary *)input
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(queryActrAssuranceDetail:(NSDictionary *)input
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
 @end
