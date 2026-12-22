@@ -21,7 +21,7 @@ uuid = { version = "1.18" }
 # Optional dependencies for utilities
 anyhow = "1.0"
 tracing = "0.1"
-maxminddb = { version = "0.27", optional = true }
+maxminddb = { version = "0.31", optional = true }
 # Keep Reqwest on Rustls 0.23 so the verifier security floors below apply.
 reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls-native-roots", "blocking"], optional = true }
 # Match the workspace TLS security floors without selecting a crypto provider.

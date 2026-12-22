@@ -100,7 +100,7 @@ impl GeoIpService {
 
         info!(
             "GeoIP service initialized (build epoch: {})",
-            reader.metadata.build_epoch
+            reader.metadata().build_epoch
         );
         Ok(Self { reader })
     }
@@ -207,7 +207,7 @@ impl GeoIpService {
 
     /// Get database metadata
     pub fn metadata(&self) -> &maxminddb::Metadata {
-        &self.reader.metadata
+        self.reader.metadata()
     }
 }
 
