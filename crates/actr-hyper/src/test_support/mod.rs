@@ -1661,6 +1661,63 @@ pub mod concurrency;
 pub fn dynclib_active_bridge_count() -> usize {
     crate::dynclib::active_bridge_count()
 }
+
+/// Return the path to the compiled `dynclib_actr_fixture` shared library.
+///
+/// If `ACTR_DYNCLIB_FIXTURE` is set (for example, prebuilt once by CI), reuse
+/// that artifact directly without spawning `cargo build`. Otherwise compile the
+/// fixture once per process into its dedicated target directory.
+#[cfg(feature = "dynclib-engine")]
+pub fn dynclib_fixture_path() -> std::path::PathBuf {
+    if let Some(prebuilt) = std::env::var_os("ACTR_DYNCLIB_FIXTURE")
+        && !prebuilt.is_empty()
+    {
+        let path = std::path::PathBuf::from(prebuilt);
+        assert!(
+            path.is_file(),
+            "ACTR_DYNCLIB_FIXTURE points to a missing file: {}",
+            path.display()
+        );
+        return path;
+    }
+
+    static FIXTURE_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    FIXTURE_PATH
+        .get_or_init(|| {
+            let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let fixture_dir = manifest_dir.join("tests/dynclib_actr_fixture");
+            let target_dir =
+                manifest_dir.join("../../target/core-hyper-tests-dynclib-actr-fixture");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut cmd = std::process::Command::new(cargo);
+            cmd.args(["build", "--locked", "--target-dir"])
+                .arg(&target_dir)
+                .current_dir(&fixture_dir)
+                .env_remove("RUSTFLAGS")
+                .env("CARGO_ENCODED_RUSTFLAGS", "")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("LLVM_PROFILE_FILE");
+            if std::env::var_os("CARGO_LLVM_COV").is_some() {
+                cmd.env_remove("RUSTC_WRAPPER");
+            }
+            let status = cmd.status().expect("failed to build dynclib fixture");
+            assert!(status.success(), "dynclib fixture build failed");
+
+            let library = format!(
+                "{}dynclib_actr_fixture{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX,
+            );
+            let path = target_dir.join("debug").join(library);
+            assert!(
+                path.is_file(),
+                "dynclib fixture binary not found at {}",
+                path.display()
+            );
+            path
+        })
+        .clone()
+}
 /// Authenticated context for mock wires whose scenarios do not run a handshake.
 pub fn verified_peer_context_for_test() -> Arc<crate::transport::VerifiedPeerContext> {
     Arc::new(crate::transport::secure_channel::test_context(1))

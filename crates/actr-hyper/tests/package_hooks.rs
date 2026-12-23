@@ -1,7 +1,7 @@
 #![cfg(any(feature = "wasm-engine", feature = "dynclib-engine"))]
 
 #[cfg(feature = "dynclib-engine")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(feature = "dynclib-engine")]
 use std::sync::LazyLock;
@@ -25,7 +25,7 @@ use actr_hyper::dynclib::DynclibHost;
 use actr_hyper::test_support::instantiate_dynclib_workload;
 
 #[cfg(all(feature = "wasm-engine", actr_wasm_fixture_available))]
-#[path = "wasm_actr_fixture.rs"]
+#[path = "support/wasm_actr_fixture.rs"]
 mod wasm_actr_fixture;
 
 #[cfg(feature = "dynclib-engine")]
@@ -287,24 +287,7 @@ async fn wasm_package_receives_on_ready_and_on_stop() {
 
 #[cfg(feature = "dynclib-engine")]
 fn fixture_so_path() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture_dir = manifest_dir.join("tests/dynclib_actr_fixture");
-
-    let status = std::process::Command::new("cargo")
-        .args(["build"])
-        .current_dir(&fixture_dir)
-        .status()
-        .expect("failed to build dynclib fixture");
-    assert!(status.success(), "dynclib fixture build failed");
-
-    let target_dir = manifest_dir.join("../../target/core-hyper-tests-dynclib-actr-fixture/debug");
-    if cfg!(target_os = "linux") {
-        target_dir.join("libdynclib_actr_fixture.so")
-    } else if cfg!(target_os = "macos") {
-        target_dir.join("libdynclib_actr_fixture.dylib")
-    } else {
-        target_dir.join("dynclib_actr_fixture.dll")
-    }
+    actr_hyper::test_support::dynclib_fixture_path()
 }
 
 #[cfg(feature = "dynclib-engine")]

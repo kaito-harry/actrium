@@ -49,10 +49,15 @@ fn cargo_check(project_dir: &std::path::Path) -> Output {
     // tree and accidentally pick up an unrelated Cargo.toml (for example when
     // tempdirs live under `/tmp` and the user has a stray `/tmp/Cargo.toml`).
     let manifest_path = project_dir.join("Cargo.toml");
+    let target_dir = std::env::var_os("ACTR_RUST_ECHO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("target/rust-echo-check"));
     Command::new("cargo")
         .arg("check")
         .arg("--manifest-path")
         .arg(&manifest_path)
+        .env("CARGO_TARGET_DIR", target_dir)
         .current_dir(project_dir)
         .output()
         .expect("failed to run cargo check")

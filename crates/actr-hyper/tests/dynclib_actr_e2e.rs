@@ -14,11 +14,12 @@
 #![cfg(feature = "dynclib-engine")]
 
 use actr_framework::guest::dynclib_abi::{InitPayloadV1, version};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use actr_hyper::dynclib::DynclibHost;
-use actr_hyper::test_support::{dynclib_active_bridge_count, instantiate_dynclib_workload};
+use actr_hyper::test_support::{
+    dynclib_active_bridge_count, dynclib_fixture_path, instantiate_dynclib_workload,
+};
 use actr_hyper::workload::{HostAbiFn, HostOperation, HostOperationResult, InvocationContext};
 use actr_protocol::{
     ActrError, ActrId, ConnectionNotReadyInfo, RpcEnvelope, prost::Message as ProstMessage,
@@ -39,25 +40,7 @@ struct TypedDoubleResponse {
 // ---- helpers ---------------------------------------------------------------
 
 fn fixture_so_path() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture_dir = manifest_dir.join("tests/dynclib_actr_fixture");
-
-    // Build the fixture cdylib
-    let status = Command::new("cargo")
-        .args(["build"])
-        .current_dir(&fixture_dir)
-        .status()
-        .expect("failed to build dynclib fixture");
-    assert!(status.success(), "dynclib fixture build failed");
-
-    let target_dir = manifest_dir.join("../../target/core-hyper-tests-dynclib-actr-fixture/debug");
-    if cfg!(target_os = "linux") {
-        target_dir.join("libdynclib_actr_fixture.so")
-    } else if cfg!(target_os = "macos") {
-        target_dir.join("libdynclib_actr_fixture.dylib")
-    } else {
-        target_dir.join("dynclib_actr_fixture.dll")
-    }
+    dynclib_fixture_path()
 }
 
 fn make_envelope(route_key: &str, payload: Vec<u8>) -> Vec<u8> {

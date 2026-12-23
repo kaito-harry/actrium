@@ -2,9 +2,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use actr_hyper::test_support::inspect_workload_package;
+use actr_hyper::test_support::{dynclib_fixture_path, inspect_workload_package};
 use actr_hyper::{BinaryKind, Hyper, HyperConfig, StaticTrust, WorkloadPackage};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
@@ -13,24 +12,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 fn fixture_so_path() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture_dir = manifest_dir.join("tests/dynclib_actr_fixture");
-
-    let status = Command::new("cargo")
-        .args(["build"])
-        .current_dir(&fixture_dir)
-        .status()
-        .expect("failed to build dynclib fixture");
-    assert!(status.success(), "dynclib fixture build failed");
-
-    let target_dir = manifest_dir.join("../../target/core-hyper-tests-dynclib-actr-fixture/debug");
-    if cfg!(target_os = "linux") {
-        target_dir.join("libdynclib_actr_fixture.so")
-    } else if cfg!(target_os = "macos") {
-        target_dir.join("libdynclib_actr_fixture.dylib")
-    } else {
-        target_dir.join("dynclib_actr_fixture.dll")
-    }
+    dynclib_fixture_path()
 }
 
 fn dynclib_suffix() -> &'static str {

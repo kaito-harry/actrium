@@ -129,7 +129,10 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.99.0
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_ENABLED: "false"
+      SCCACHE_GHA_VERSION: ""
+      SCCACHE_DIR: /tmp/actr-web-sccache
+      SCCACHE_CACHE_SIZE: 1G
     steps:
       - uses: actions/checkout@v5
       - name: Cache CLI web runtime assets
@@ -306,6 +309,7 @@ jobs:
       ACTR_TARGET_DIR: ${{ github.workspace }}/target/e2e-cache/package-runtime-echo/native
       LORAN_TARGET_DIR: ${{ github.workspace }}/target/e2e-cache/package-runtime-echo/native
       WORKSPACE_TARGET_DIR: ${{ github.workspace }}/target/e2e-cache/package-runtime-echo/native
+      TEMP_SERVICE_TARGET_DIR: ${{ github.workspace }}/target/e2e-cache/package-runtime-echo/native
     steps:
       - uses: actions/checkout@v5
       - name: Prepare Linux build space
@@ -317,7 +321,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/actr-e2e-sccache
-          key: e2e-sccache-v1-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          key: e2e-sccache-v2-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            e2e-sccache-v2-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
         with:
@@ -343,6 +349,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
+      - name: Cache protoc-gen-prost
+        id: protoc-gen-prost
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/protoc-gen-prost
+          key: protoc-gen-prost-v0.5.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install protoc-gen-prost
+        if: steps.protoc-gen-prost.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v protoc-gen-prost >/dev/null 2>&1; then
+            cargo install --locked protoc-gen-prost --version 0.5.0
+          fi
       - name: Download CLI web runtime assets
         uses: actions/download-artifact@v4
         with:
@@ -371,6 +389,13 @@ jobs:
           test -x "$fixture"
           "$fixture" --list | grep -Fx 'package_runtime_fixture: test'
           printf 'LORAN_BIN=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Prebuild Rust codegen plugin
+        run: |
+          CARGO_TARGET_DIR="$ACTR_TARGET_DIR" cargo build --locked \
+            -p actr-framework-protoc-codegen --bin protoc-gen-actrframework
+          plugin="$ACTR_TARGET_DIR/debug/protoc-gen-actrframework"
+          test -x "$plugin"
+          printf 'ACTR_RUST_PLUGIN_PATH=%s\n' "$plugin" >> "$GITHUB_ENV"
       - name: Run signed package runtime echo e2e
         if: matrix.scenario == 'echo'
         run: bash tests/e2e/actr/package-runtime-echo/run.sh
@@ -442,9 +467,12 @@ jobs:
       # (missing wasm32-wasip2 / wasm-component-ld) rather than silently
       # compiling the fixture tests out.
       ACTR_REQUIRE_WASM_FIXTURE: "1"
-      # rustc-level compilation cache shared with the Test (Rust) shards.
+      # Bounded local rustc cache (avoids GHA cache eviction from tiny per-object entries).
       RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_ENABLED: "false"
+      SCCACHE_GHA_VERSION: ""
+      SCCACHE_DIR: /tmp/actr-rust-sccache
+      SCCACHE_CACHE_SIZE: 2G
     steps:
       - uses: actions/checkout@v5
       - name: Prepare Linux build space
@@ -461,6 +489,14 @@ jobs:
         with:
           repo-token: ${{ github.token }}
           version: ${{ vars.PROTOC_VERSION || '29.3' }}
+      - name: Restore Rust compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/actr-rust-sccache
+          key: rust-sccache-v2-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            rust-sccache-v2-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
         with:
@@ -539,6 +575,21 @@ jobs:
         env:
           CARGO_BUILD_WARNINGS: deny
         run: cargo +1.99.0 clippy --workspace --all-targets --all-features
+      - name: Clippy (actr-hyper default features, deny warnings)
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo +1.99.0 clippy -p actr-hyper --all-targets
+      - name: Record and stop Rust compiler cache
+        if: always()
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+      - name: Save Rust compiler cache
+        if: success() && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/actr-rust-sccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   test:
     name: Test (Rust, ${{ matrix.shard }})
@@ -551,8 +602,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Isolate real-network suites and tests that launch expensive child builds.
-        shard: [build-heavy, network, rest-1, rest-2]
+        # Isolate real-network actr-hyper suites in a scoped build; run the rest across two balanced shards.
+        shard: [network, rest-1, rest-2]
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
@@ -560,6 +611,8 @@ jobs:
       # (missing wasm32-wasip2 / wasm-component-ld) rather than silently
       # compiling the fixture tests out.
       ACTR_REQUIRE_WASM_FIXTURE: "1"
+      # Speed up per-process WASM JIT compilation across nextest test processes.
+      ACTR_WASM_FAST_COMPILE: "1"
       # Fail the bindable-address probe instead of skipping: the mobile
       # recovery tests must not go green on a runner where their rebind
       # evidence never executed.
@@ -573,11 +626,28 @@ jobs:
       SCCACHE_GHA_ENABLED: "false"
       SCCACHE_GHA_VERSION: ""
       SCCACHE_DIR: /tmp/actr-test-sccache
-      SCCACHE_CACHE_SIZE: 2G
-      BUILD_HEAVY_BINARIES: binary(rust_echo) | binary(dynclib_actr_e2e)
+      SCCACHE_CACHE_SIZE: 3G
+      NETWORK_TEST_TARGETS: >-
+        mobile_rtc_pair_contract
+        mobile_rtc_multi_peer
+        recovery_attempt_timer
+        webrtc_large_mobile_recovery
+        mobile_full_disconnect_recovery
+        mobile_network_event_scenarios
+        ice_restart
+        ice_restart_with_signaling_disruption
+        ice_restart_unilateral_outage
+        turn_credential_rotation
+        webrtc_large_data_transfer
+        webrtc_initial_connection_timeout
+        media_loopback
+        outproc_disconnect_reconnect
+        outproc_connection_rebuild
+        recovery_vnet_supervisor
+        mock_loran_integration
       # nextest filterset selecting the realtime shard's binaries and the
-      # in-crate connection-governance suites; the rest shard runs `not(...)`.
-      # Keep in sync with the shard rationale above.
+      # in-crate connection-governance suites; the rest shards run `not(...)`.
+      # Keep in sync with NETWORK_TEST_TARGETS above.
       REALTIME_BINARIES: >-
         binary(mobile_rtc_pair_contract)
         | binary(mobile_rtc_multi_peer)
@@ -595,8 +665,6 @@ jobs:
         | binary(webrtc_large_data_transfer)
         | binary(webrtc_initial_connection_timeout)
         | binary(media_loopback)
-        | binary(dynclib_actr_e2e)
-        | binary(rust_echo)
         | binary(outproc_disconnect_reconnect)
         | binary(outproc_connection_rebuild)
         | binary(recovery_vnet_supervisor)
@@ -622,33 +690,58 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: false
-          # Both shards read the same dependencies; only one compresses/saves.
+          # All shards read the same dependencies; only one compresses/saves.
           save-if: ${{ matrix.shard == 'rest-1' }}
       - name: Restore test compiler cache
         id: compiler-cache
         uses: actions/cache/restore@v4
         with:
           path: /tmp/actr-test-sccache
-          key: test-sccache-v1-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          key: test-sccache-v2-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            test-sccache-v2-rust1.99.0-${{ runner.os }}-${{ runner.arch }}-
       - name: Run sccache-cache
-        # rustc-level compilation cache backed by the GitHub Actions cache.
-        # The workspace's full test-target set exceeds what rust-cache can
-        # store on the runner disk; sccache keeps only a working set locally.
+        # rustc-level compilation cache backed by a bounded local directory.
         uses: mozilla-actions/sccache-action@v0.0.9
         with:
           version: v0.18.0
       - name: Install prebuilt WebAssembly tools
         uses: ./.github/actions/install-wasm-tools
       - name: Download CLI web runtime assets
+        if: startsWith(matrix.shard, 'rest-')
         uses: actions/download-artifact@v4
         with:
           name: cli-web-runtime
           path: crates/actr-cli/assets/web-runtime
       - name: Sync CLI source assets
+        if: startsWith(matrix.shard, 'rest-')
         run: |
           test -s crates/actr-cli/assets/web-runtime/actr_sw_host_bg.wasm
           test -s crates/actr-cli/assets/web-runtime/actr_sw_host.js
           bash packages/actr-web/scripts/sync-cli-assets.sh --skip-sw-host
+      - name: Cache protoc-gen-prost
+        id: protoc-gen-prost
+        if: startsWith(matrix.shard, 'rest-')
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/protoc-gen-prost
+          key: protoc-gen-prost-v0.5.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install protoc-gen-prost
+        if: startsWith(matrix.shard, 'rest-') && steps.protoc-gen-prost.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v protoc-gen-prost >/dev/null 2>&1; then
+            cargo install --locked protoc-gen-prost --version 0.5.0
+          fi
+      - name: Prebuild dynclib test fixture
+        if: startsWith(matrix.shard, 'rest-')
+        run: |
+          fixture_target="$PWD/target/core-hyper-tests-dynclib-actr-fixture"
+          cargo build --locked \
+            --manifest-path crates/actr-hyper/tests/dynclib_actr_fixture/Cargo.toml \
+            --target-dir "$fixture_target"
+          fixture="$fixture_target/debug/libdynclib_actr_fixture.so"
+          test -f "$fixture"
+          printf 'ACTR_DYNCLIB_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
       - name: Install cargo-nextest
         # Prebuilt binary. Pin to a fixed release for reproducibility if
         # desired via `taiki-e/install-action@v2` with `tool: cargo-nextest@<ver>`.
@@ -664,6 +757,10 @@ jobs:
           cargo nextest list --workspace --all-features \
             --list-type binaries-only --message-format json \
             > "$RUNNER_TEMP/nextest-rest-binaries.json"
+          cargo build --locked -p actr-framework-protoc-codegen --bin protoc-gen-actrframework
+          plugin="$PWD/target/debug/protoc-gen-actrframework"
+          test -x "$plugin"
+          printf 'ACTR_RUST_PLUGIN_PATH=%s\n' "$plugin" >> "$GITHUB_ENV"
           cargo nextest list \
             --cargo-metadata "$RUNNER_TEMP/nextest-rest-cargo.json" \
             --binaries-metadata "$RUNNER_TEMP/nextest-rest-binaries.json" \
@@ -687,10 +784,19 @@ jobs:
               raise SystemExit("RFC-0507 acceptance must be selected exactly once in the rest shard")
           print(f"RFC-0507 acceptance selected in {selected[0]}; the rest suite runs it without retries")
           PY
-      - name: Verify timer guard and rest partitions
+      - name: Verify timer guard and workspace partitions
         if: startsWith(matrix.shard, 'rest-')
         run: |
           python3 .github/scripts/assert-ci-timer.py "$RUNNER_TEMP/nextest-rest-tests.json"
+          cargo nextest list \
+            --cargo-metadata "$RUNNER_TEMP/nextest-rest-cargo.json" \
+            --binaries-metadata "$RUNNER_TEMP/nextest-rest-binaries.json" \
+            --message-format json > "$RUNNER_TEMP/nextest-all-tests.json"
+          cargo nextest list \
+            --cargo-metadata "$RUNNER_TEMP/nextest-rest-cargo.json" \
+            --binaries-metadata "$RUNNER_TEMP/nextest-rest-binaries.json" \
+            -E "$REALTIME_BINARIES" --message-format json \
+            > "$RUNNER_TEMP/nextest-network-tests.json"
           for part in 1 2; do
             cargo nextest list \
               --cargo-metadata "$RUNNER_TEMP/nextest-rest-cargo.json" \
@@ -699,35 +805,85 @@ jobs:
               > "$RUNNER_TEMP/nextest-rest-$part.json"
           done
           python3 .github/scripts/assert-ci-test-partitions.py \
-            "$RUNNER_TEMP/nextest-rest-tests.json" \
+            "$RUNNER_TEMP/nextest-all-tests.json" \
+            "$RUNNER_TEMP/nextest-network-tests.json" \
             "$RUNNER_TEMP/nextest-rest-1.json" "$RUNNER_TEMP/nextest-rest-2.json"
-      - name: Verify realtime test partitions
-        if: matrix.shard == 'build-heavy' || matrix.shard == 'network'
+          python3 - "$RUNNER_TEMP/nextest-network-tests.json" "$RUNNER_TEMP/nextest-rest-tests.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          expected_bins = set(os.environ["NETWORK_TEST_TARGETS"].split())
+          network = json.load(open(sys.argv[1]))
+          unexpected = []
+          for suite in network["rust-suites"].values():
+              for name, case in suite.get("testcases", {}).items():
+                  if case["ignored"] or case["filter-match"]["status"] != "matches":
+                      continue
+                  if suite["package-name"] != "actr-hyper":
+                      unexpected.append((suite["binary-id"], name, "wrong-package"))
+                  elif suite["kind"] != "lib" and suite["binary-name"] not in expected_bins:
+                      unexpected.append((suite["binary-id"], name, "unlisted-binary"))
+          if unexpected:
+              raise SystemExit(f"Scoped network shard would miss tests: {unexpected[:10]}")
+
+          rest = json.load(open(sys.argv[2]))
+          rtc_count = 0
+          for suite in rest["rust-suites"].values():
+              if suite["package-name"] != "actr-hyper" or suite["kind"] != "lib":
+                  continue
+              for name, case in suite.get("testcases", {}).items():
+                  if (
+                      name.startswith("wire::webrtc::rtc::")
+                      and not case["ignored"]
+                      and case["filter-match"]["status"] == "matches"
+                  ):
+                      rtc_count += 1
+          if rtc_count == 0:
+              raise SystemExit("Expected wire::webrtc::rtc:: tests to be selected in rest shards")
+          print(f"Network scope guard passed; WebRTC RTC lib tests in rest shards: {rtc_count}")
+          PY
+      - name: Build scoped network test inventory
+        if: matrix.shard == 'network'
         run: |
-          cargo metadata --format-version 1 --all-features --locked > "$RUNNER_TEMP/realtime-cargo.json"
-          cargo nextest list --workspace --all-features --list-type binaries-only --message-format json > "$RUNNER_TEMP/realtime-binaries.json"
-          for partition in whole build-heavy network; do
-            filter="$REALTIME_BINARIES"
-            if [[ "$partition" == build-heavy ]]; then filter="($REALTIME_BINARIES) and ($BUILD_HEAVY_BINARIES)"; fi
-            if [[ "$partition" == network ]]; then filter="($REALTIME_BINARIES) and !($BUILD_HEAVY_BINARIES)"; fi
-            cargo nextest list --cargo-metadata "$RUNNER_TEMP/realtime-cargo.json" \
-              --binaries-metadata "$RUNNER_TEMP/realtime-binaries.json" \
-              -E "$filter" --message-format json > "$RUNNER_TEMP/realtime-$partition.json"
+          test_args=()
+          for target in $NETWORK_TEST_TARGETS; do
+            test_args+=(--test "$target")
           done
-          python3 .github/scripts/assert-ci-test-partitions.py \
-            "$RUNNER_TEMP/realtime-whole.json" "$RUNNER_TEMP/realtime-build-heavy.json" "$RUNNER_TEMP/realtime-network.json"
+          cargo metadata --format-version 1 --all-features --locked > "$RUNNER_TEMP/network-cargo.json"
+          cargo nextest list -p actr-hyper --all-features --lib "${test_args[@]}" \
+            --list-type binaries-only --message-format json > "$RUNNER_TEMP/network-binaries.json"
+          cargo nextest list --cargo-metadata "$RUNNER_TEMP/network-cargo.json" \
+            --binaries-metadata "$RUNNER_TEMP/network-binaries.json" \
+            -E "$REALTIME_BINARIES" --message-format json > "$RUNNER_TEMP/network-tests.json"
+          python3 - "$RUNNER_TEMP/network-tests.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          inv = json.load(open(sys.argv[1]))
+          expected = set(os.environ["NETWORK_TEST_TARGETS"].split())
+          seen_tests = set()
+          count = 0
+          for suite in inv["rust-suites"].values():
+              if suite["kind"] == "test":
+                  seen_tests.add(suite["binary-name"])
+              for case in suite.get("testcases", {}).values():
+                  if not case["ignored"] and case["filter-match"]["status"] == "matches":
+                      count += 1
+          missing = sorted(expected - seen_tests)
+          if missing or count == 0:
+              raise SystemExit(f"Scoped network inventory invalid: count={count}, missing={missing}")
+          print(f"Scoped network inventory verified: {count} tests across {len(seen_tests)} integration binaries + lib")
+          PY
       - name: Run tests (nextest, ${{ matrix.shard }} shard)
         env:
           NEXTEST_SHARD: ${{ matrix.shard }}
         run: |
           case "$NEXTEST_SHARD" in
-            build-heavy|network)
-              filter="($REALTIME_BINARIES) and ($BUILD_HEAVY_BINARIES)"
-              if [[ "$NEXTEST_SHARD" == network ]]; then
-                filter="($REALTIME_BINARIES) and !($BUILD_HEAVY_BINARIES)"
-              fi
-              cargo nextest run --cargo-metadata "$RUNNER_TEMP/realtime-cargo.json" \
-                --binaries-metadata "$RUNNER_TEMP/realtime-binaries.json" --no-fail-fast -E "$filter"
+            network)
+              cargo nextest run --cargo-metadata "$RUNNER_TEMP/network-cargo.json" \
+                --binaries-metadata "$RUNNER_TEMP/network-binaries.json" --no-fail-fast -E "$REALTIME_BINARIES"
               ;;
             rest-1|rest-2)
               cargo nextest run --cargo-metadata "$RUNNER_TEMP/nextest-rest-cargo.json" \
@@ -789,10 +945,13 @@ jobs:
           repo-token: ${{ github.token }}
           version: ${{ vars.PROTOC_VERSION || '29.3' }}
       - name: Restore MSRV compiler cache
-        uses: actions/cache@v4
+        id: compiler-cache
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/actr-msrv-sccache
-          key: msrv-sccache-v1-rust1.95.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          key: msrv-sccache-v2-rust1.95.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            msrv-sccache-v2-rust1.95.0-${{ runner.os }}-${{ runner.arch }}-
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
         with:
@@ -837,6 +996,12 @@ jobs:
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
+      - name: Save MSRV compiler cache
+        if: success() && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/actr-msrv-sccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
   typescript:
     name: TypeScript
@@ -1430,52 +1595,6 @@ jobs:
           --ignored
           --nocapture
 
-  webrtc:
-    name: WebRTC
-    needs: determine
-    if: needs.determine.outputs.rust_core == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: 1
-      RUSTUP_TOOLCHAIN: 1.99.0
-    steps:
-      - uses: actions/checkout@v5
-      - name: Prepare Linux build space
-        uses: ./.github/actions/prepare-linux-build-if-needed
-        with:
-          minimum-free-gib: "64"
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.0
-        with:
-          components: clippy
-          targets: wasm32-wasip2,wasm32-unknown-unknown
-      - name: Install protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ github.token }}
-          version: ${{ vars.PROTOC_VERSION || '29.3' }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: false
-      - name: Install prebuilt WebAssembly tools
-        uses: ./.github/actions/install-wasm-tools
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@cargo-nextest
-      # Exercise the native RTC implementation in a dedicated job.
-      - name: Clippy (WebRTC, deny warnings)
-        env:
-          CARGO_BUILD_WARNINGS: deny
-        run: cargo +1.99.0 clippy -p actr-hyper --all-targets
-      # nextest (not bare cargo test): the real-PC suites in this filter hit
-      # CI-load handshake-timing flakes, and libtest would fail the whole job
-      # on the first one without retries or running the rest. nextest picks up
-      # the .config/nextest.toml retry overrides and --no-fail-fast semantics.
-      - name: Test (WebRTC)
-        run: cargo nextest run -p actr-hyper -E 'test(/^wire::webrtc::rtc/)' --no-fail-fast
-
   csharp:
     name: C#
     needs: determine
@@ -1506,7 +1625,6 @@ jobs:
       - web
       - c_go_workloads
       - test
-      - webrtc
     env:
       MODE: ${{ needs.determine.outputs.mode }}
       IDENTITY_RESULT: ${{ needs.identity.result }}
@@ -1530,7 +1648,6 @@ jobs:
       E2E_RUST_RESULT: ${{ needs.e2e_rust.result }}
       E2E_PACKAGE_RUNTIME_RESULT: ${{ needs.e2e_package_runtime.result }}
       TEST_RESULT: ${{ needs.test.result }}
-      WEBRTC_RESULT: ${{ needs.webrtc.result }}
     steps:
       - name: Summarize gate
         run: |
@@ -1559,7 +1676,6 @@ jobs:
               "e2e_rust": os.environ["E2E_RUST_RESULT"],
               "e2e_package_runtime": os.environ["E2E_PACKAGE_RUNTIME_RESULT"],
               "test": os.environ["TEST_RESULT"],
-              "webrtc": os.environ["WEBRTC_RESULT"],
           }
 
           changed_files = json.loads(os.environ.get("CHANGED_FILES_JSON") or "[]")

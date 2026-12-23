@@ -493,7 +493,7 @@ RuntimeError
 
 - `actr-hyper/tests/wasm_actr_e2e.rs`: WASM actr end-to-end tests
 - `actr-hyper/tests/component_model_dispatch.rs`: Component Model dispatch verification
-- `actr-hyper/tests/wasm_host.rs`: WasmHost invalid-binary failure-path coverage
+- `actr-hyper/src/wasm/host_tests.rs`: WasmHost invalid-binary failure-path coverage
 
 ---
 

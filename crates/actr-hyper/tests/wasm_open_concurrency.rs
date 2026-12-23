@@ -1,23 +1,20 @@
-//! M5 — open same-instance wasm concurrency.
+//! M5 — open same-instance wasm concurrency (unique scenarios).
 //!
 //! These tests drive the 0.2.0 (async-world) fixture through the production
 //! dispatch path — a conflict-key scheduler in front of the **interleaved**
 //! runner (`WasmWorkloadV2::run_interleaved`, a resident `run_concurrent`
-//! region) — and assert the M5 guarantees end-to-end:
+//! region). Core isomorphism facets (distinct-key interleave, same-key
+//! serialization, budget cap, in-flight trap whole-region teardown + rebuild,
+//! per-dispatch timeout + recovery, and gate-off serial degradation) are
+//! covered in `dispatch_isomorphism.rs`.
 //!
-//! 1. distinct-key dispatches truly interleave inside ONE instance (MAX_SEEN>=2)
-//! 2. same-key dispatches stay strictly serial (MAX_SEEN==1)
-//! 3. concurrency never exceeds the scheduler budget C
-//! 4. an in-flight guest trap fails ALL siblings together and rebuilds (5. the
-//!    whole-region teardown is asserted explicitly there too)
-//! 6. a per-dispatch timeout hard-cancels the stuck Store (bounded, no hang),
-//!    fails co-resident siblings, rebuilds, and frees the timed-out key; and
-//!    (6b) the same-key timeout seam stays sealed — a same-key sibling never
-//!    enters before the old Store has been discarded
-//! 7. gate-off degrades to the serial M4 path (MAX_SEEN==1)
-//! 8. the node-integration seam: the dedup write-back (node.rs:~1204) is correct
-//!    around a gate-on interleaved wasm V2 dispatch (see the scope note on that
-//!    test for what a full real-node crossing is blocked by)
+//! This file retains the scenarios unique to WASM concurrency:
+//!
+//! - quota-denied store rebuild waiting on a single release event (INV-21)
+//! - recovery waiting for invocation quota then re-initializing both hooks
+//! - same-key timeout seam sealing until the first dispatch leaves
+//! - node-integration dedup write-back around a gate-on interleaved dispatch
+//! - V2 guest single-dispatch positive control on the interleaved runner
 //!
 //! Evidence is gathered without sleep-based coordination: the guest reports the
 //! peak in-flight count it observed in its own linear memory (MAX_SEEN), and the
@@ -33,7 +30,7 @@ use std::time::Duration;
 // `crates/actr-hyper/tests/common/concurrency.rs`.
 use actr_hyper::config::WasmRuntimeLimits;
 use actr_hyper::test_support::concurrency::{
-    BOOM, ECHO, PROBE, await_dispatch, caller, gate_bridge, probe_spec, read_u32, spawn_dispatch,
+    BOOM, PROBE, await_dispatch, caller, gate_bridge, probe_spec, read_u32, spawn_dispatch,
     wait_entered,
 };
 use actr_hyper::test_support::{
@@ -48,7 +45,7 @@ use actr_protocol::ActrId;
 use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc};
 
-#[path = "wasm_actr_fixture.rs"]
+#[path = "support/wasm_actr_fixture.rs"]
 mod wasm_actr_fixture;
 
 fn fixture_bytes() -> &'static [u8] {
@@ -95,206 +92,6 @@ async fn hold_instantiate_quota_when_available(
             Err(error) => panic!("unexpected quota acquisition error: {error}"),
         }
     }
-}
-
-// ── Facet 1 — distinct keys truly interleave (MAX_SEEN >= 2) ─────────────────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn interleave_distinct_keys_reaches_max_seen_2() {
-    let _quota_isolation = wasm_process_quota_test_lock().lock().await;
-    let wl = instantiate_wasm_workload(v2_fixture_host())
-        .await
-        .expect("instantiate");
-    let dispatcher = Arc::new(wl.into_concurrent_dispatcher(probe_spec(), 8, 256, None));
-    let (bridge, mut ctl) = gate_bridge();
-
-    // Two distinct callers -> distinct conflict keys -> eligible to run at once.
-    let d1 = spawn_dispatch(&dispatcher, PROBE, vec![], caller(1), &bridge);
-    let d2 = spawn_dispatch(&dispatcher, PROBE, vec![], caller(2), &bridge);
-
-    // Both must be suspended inside the ONE instance before either is released.
-    wait_entered(&mut ctl.gate_entered, 2).await;
-    ctl.gate_release.add_permits(2);
-
-    let m1 = read_u32(
-        &await_dispatch(d1, "distinct d1")
-            .await
-            .expect("d1 dispatch ok"),
-    );
-    let m2 = read_u32(
-        &await_dispatch(d2, "distinct d2")
-            .await
-            .expect("d2 dispatch ok"),
-    );
-
-    assert!(
-        m1.max(m2) >= 2,
-        "distinct-key dispatches must interleave inside one instance \
-         (MAX_SEEN>=2), got {m1} and {m2}"
-    );
-}
-
-// ── Facet 2 — same key stays strictly serial (MAX_SEEN == 1) ─────────────────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn same_key_stays_serial_max_seen_1() {
-    let _quota_isolation = wasm_process_quota_test_lock().lock().await;
-    let wl = instantiate_wasm_workload(v2_fixture_host())
-        .await
-        .expect("instantiate");
-    let dispatcher = Arc::new(wl.into_concurrent_dispatcher(probe_spec(), 8, 256, None));
-    let (bridge, mut ctl) = gate_bridge();
-
-    // SAME caller -> same conflict key -> the scheduler must serialize them.
-    let a = spawn_dispatch(&dispatcher, PROBE, vec![], caller(7), &bridge);
-    let b = spawn_dispatch(&dispatcher, PROBE, vec![], caller(7), &bridge);
-
-    // Only ONE may be in the guest at a time, so we release strictly by the
-    // guest's real *entry* order, never by spawn order. The scheduler is free to
-    // admit either submission first; whichever it admits parks at the gate and
-    // signals entry, we hand it exactly one permit, it replies and frees the
-    // key, and only then can the second be admitted and enter. Awaiting a fixed
-    // JoinHandle between releases would be a latent deadlock: if the scheduler
-    // admitted the *other* task first, that handle stays parked with no permit
-    // and the await hangs forever. Release-by-entry keeps this deterministic
-    // regardless of which submission the scheduler dequeues first.
-    for _ in 0..2 {
-        wait_entered(&mut ctl.gate_entered, 1).await;
-        ctl.gate_release.add_permits(1);
-    }
-    let first = read_u32(
-        &await_dispatch(a, "same-key A")
-            .await
-            .expect("first dispatch ok"),
-    );
-    let second = read_u32(
-        &await_dispatch(b, "same-key B")
-            .await
-            .expect("second dispatch ok"),
-    );
-
-    // Never overlapped => the shared in-flight counter never exceeded 1.
-    assert_eq!(first, 1, "same-key dispatch A must never overlap a sibling");
-    assert_eq!(
-        second, 1,
-        "same-key dispatch B must never overlap a sibling"
-    );
-}
-
-// ── Facet 3 — concurrency is capped at the scheduler budget C ────────────────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrency_capped_at_budget() {
-    let _quota_isolation = wasm_process_quota_test_lock().lock().await;
-    const C: usize = 3;
-    let wl = instantiate_wasm_workload(v2_fixture_host())
-        .await
-        .expect("instantiate");
-    // queue_cap high enough to admit all submissions; budget bounds in-flight.
-    let dispatcher = Arc::new(wl.into_concurrent_dispatcher(probe_spec(), C, 256, None));
-    let (bridge, mut ctl) = gate_bridge();
-
-    // C+2 distinct keys all want to run; only C may be in flight at once.
-    let mut handles = Vec::new();
-    for i in 0..(C as u64 + 2) {
-        handles.push(spawn_dispatch(
-            &dispatcher,
-            PROBE,
-            vec![],
-            caller(100 + i),
-            &bridge,
-        ));
-    }
-
-    // Exactly C reach the guest and park; the extra 2 wait for a budget slot.
-    wait_entered(&mut ctl.gate_entered, C).await;
-    // Release everything; as the first C drain, the extra 2 are admitted.
-    ctl.gate_release.add_permits(C + 2);
-
-    let mut peak = 0u32;
-    for h in handles {
-        peak = peak.max(read_u32(
-            &await_dispatch(h, "budget dispatch")
-                .await
-                .expect("dispatch ok"),
-        ));
-    }
-    assert_eq!(
-        peak, C as u32,
-        "peak in-flight must equal the budget C={C} (never exceed it)"
-    );
-}
-
-// ── Facets 4 & 5 — an in-flight trap fails ALL siblings and rebuilds ─────────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inflight_trap_fails_all_siblings_then_rebuilds() {
-    let _quota_isolation = wasm_process_quota_test_lock().lock().await;
-    const SIBLINGS: u64 = 3;
-    let wl = instantiate_wasm_workload(v2_fixture_host())
-        .await
-        .expect("instantiate");
-    let dispatcher = Arc::new(wl.into_concurrent_dispatcher(probe_spec(), 8, 256, None));
-    let (bridge, mut ctl) = gate_bridge();
-
-    // N-1 probe siblings park at test/gate (held), and one boom dispatch parks
-    // at test/double_impl. All distinct keys, all in flight in the ONE region.
-    let mut siblings = Vec::new();
-    for i in 0..SIBLINGS {
-        siblings.push(spawn_dispatch(
-            &dispatcher,
-            PROBE,
-            vec![],
-            caller(200 + i),
-            &bridge,
-        ));
-    }
-    let boom = spawn_dispatch(
-        &dispatcher,
-        BOOM,
-        1i32.to_le_bytes().to_vec(),
-        caller(299),
-        &bridge,
-    );
-
-    // Wait until every sibling AND boom are suspended inside the instance.
-    wait_entered(&mut ctl.gate_entered, SIBLINGS as usize).await;
-    wait_entered(&mut ctl.impl_entered, 1).await;
-
-    // Release ONLY boom's host import: it returns, the guest panics after the
-    // await, and the whole run_concurrent region collapses — taking every
-    // in-flight sibling down with it (facet 5: whole-region teardown, not
-    // per-task isolation).
-    ctl.impl_release.add_permits(1);
-
-    let boom_res = await_dispatch(boom, "boom").await;
-    assert!(boom_res.is_err(), "the trapping dispatch itself must fail");
-    for (i, h) in siblings.into_iter().enumerate() {
-        let res = await_dispatch(h, "trap sibling").await;
-        assert!(
-            res.is_err(),
-            "sibling {i} must fail when a co-resident dispatch traps (whole-region teardown)"
-        );
-        let msg = format!("{:?}", res.unwrap_err()).to_lowercase();
-        assert!(
-            msg.contains("trap") || msg.contains("unavailable") || msg.contains("instance"),
-            "sibling {i} must fail with a retryable trap-class error, got: {msg}"
-        );
-    }
-
-    // The instance must rebuild: a fresh dispatch succeeds AND reports
-    // MAX_SEEN==1, which can only be true on a fresh linear memory (the pre-trap
-    // in-flight count was SIBLINGS and never decremented on the torn-down region).
-    ctl.gate_release.add_permits(1); // let the recovery probe pass straight through
-    let recovered = dispatcher
-        .dispatch(PROBE, vec![], caller(777), &bridge)
-        .await
-        .expect("a dispatch after the trap must succeed on the rebuilt instance");
-    assert_eq!(
-        read_u32(&recovered),
-        1,
-        "post-trap probe must see MAX_SEEN==1 (fresh linear memory ⇒ rebuild + cleared invocations)"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -447,71 +244,6 @@ async fn recovery_waits_for_invocation_quota_then_initializes_both_hooks() {
     runner.shutdown().await;
 }
 
-// ── Facet 6 — per-dispatch timeout: hard cancel, sibling failure, rebuild ────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dispatch_timeout_discards_store_fails_siblings_and_recovers() {
-    let _quota_isolation = wasm_process_quota_test_lock().lock().await;
-    let wl = instantiate_wasm_workload(v2_fixture_host())
-        .await
-        .expect("instantiate");
-    // 300ms per-dispatch deadline, enforced inside the region.
-    let dispatcher = Arc::new(wl.into_concurrent_dispatcher(
-        probe_spec(),
-        8,
-        256,
-        Some(Duration::from_millis(300)),
-    ));
-    let (bridge, mut ctl) = gate_bridge();
-
-    // Two distinct-key dispatches both park at the gate forever. The first
-    // deadline must discard the whole Store: Wasmtime does not cancel a guest
-    // task merely because its `call_concurrent` future is dropped.
-    let a = spawn_dispatch(&dispatcher, PROBE, vec![], caller(1), &bridge);
-    let b = spawn_dispatch(&dispatcher, PROBE, vec![], caller(2), &bridge);
-    wait_entered(&mut ctl.gate_entered, 2).await;
-
-    // Bounded resolution to TimedOut — a real hang would trip this watchdog.
-    let ra = tokio::time::timeout(Duration::from_secs(5), a)
-        .await
-        .expect("dispatch A must resolve within the watchdog, not hang")
-        .unwrap();
-    let rb = tokio::time::timeout(Duration::from_secs(5), b)
-        .await
-        .expect("dispatch B must resolve within the watchdog, not hang")
-        .unwrap();
-    let outcomes = [&ra, &rb];
-    let timed_out = usize::from(matches!(&ra, Err(actr_protocol::ActrError::TimedOut)))
-        + usize::from(matches!(&rb, Err(actr_protocol::ActrError::TimedOut)));
-    let unavailable = usize::from(matches!(&ra, Err(actr_protocol::ActrError::Unavailable(_))))
-        + usize::from(matches!(&rb, Err(actr_protocol::ActrError::Unavailable(_))));
-    assert_eq!(
-        timed_out, 1,
-        "exactly the deadline that collapses the Store reports TimedOut: {outcomes:?}"
-    );
-    assert_eq!(
-        unavailable, 1,
-        "the co-resident sibling must fail retryably when the Store is discarded: {outcomes:?}"
-    );
-
-    // A NEW dispatch on A's key must complete promptly after a fresh Store is
-    // instantiated. The un-gated echo route isolates key release + rebuild
-    // serviceability from the intentionally unreleased old gate waiters.
-    let payload = b"post-timeout".to_vec();
-    let recovered = tokio::time::timeout(
-        Duration::from_secs(5),
-        dispatcher.dispatch(ECHO, payload.clone(), caller(1), &bridge),
-    )
-    .await
-    .expect("same-key dispatch after a timeout must not hang (key was freed)")
-    .expect("same-key dispatch after a timeout must succeed on the rebuilt Store");
-    assert_eq!(
-        recovered.as_ref(),
-        payload.as_slice(),
-        "the recovered dispatch must round-trip on the rebuilt instance"
-    );
-}
-
 // ── Facet 6b — same-key timeout seam: region stays sealed until the first ─────
 //               dispatch truly leaves (direct entry-order proof)
 //
@@ -575,73 +307,6 @@ async fn same_key_timeout_seam_seals_region_until_first_leaves() {
     let _second_resolved = await_dispatch(second, "seam second").await;
 
     dispatcher.shutdown().await;
-}
-
-// ── Facet 7 — gate off degrades to the serial M4 path (MAX_SEEN == 1) ────────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gate_off_is_serial_max_seen_1() {
-    let _quota_isolation = wasm_process_quota_test_lock().lock().await;
-    use actr_hyper::workload::InvocationContext;
-    use actr_protocol::{Direction, RpcEnvelope, prost::Message as _};
-
-    let wl = instantiate_wasm_workload(v2_fixture_host())
-        .await
-        .expect("instantiate");
-    // Serial runner (gate off): the V2 kernel drives the per-dispatch region.
-    let runner = Arc::new(wl.into_workload_runner());
-    let (bridge, mut ctl) = gate_bridge();
-
-    let spawn_serial = |serial: u64, bridge: HostAbiFn| {
-        let runner = runner.clone();
-        tokio::spawn(async move {
-            let bytes = RpcEnvelope {
-                route_key: PROBE.to_string(),
-                payload: Some(Bytes::new()),
-                request_id: format!("serial-{serial}"),
-                direction: Some(Direction::Request as i32),
-                ..Default::default()
-            }
-            .encode_to_vec();
-            let inv = InvocationContext {
-                self_id: ActrId::default(),
-                caller_id: caller(serial),
-                request_id: format!("serial-{serial}"),
-            };
-            runner.dispatch(&bytes, inv, &bridge).await
-        })
-    };
-
-    // Submit two "concurrently" to the serial runner. It processes one at a
-    // time, so the second cannot enter the guest until the first completes.
-    let a = spawn_serial(1, bridge.clone());
-    let b = spawn_serial(2, bridge.clone());
-
-    // The serial runner processes one command at a time, but the order the two
-    // spawned tasks reach its command channel is NOT the spawn order. Release by
-    // the guest's real entry order (as in facet 2), not by awaiting a fixed
-    // handle: hand a permit to whichever the runner ran first, let it reply, then
-    // the second is dequeued and enters. Awaiting `a` specifically between
-    // releases could hang if the runner happened to run `b` first.
-    for _ in 0..2 {
-        wait_entered(&mut ctl.gate_entered, 1).await;
-        ctl.gate_release.add_permits(1);
-    }
-    let first = read_u32(
-        &await_dispatch(a, "serial A")
-            .await
-            .expect("serial first ok"),
-    );
-    let second = read_u32(
-        &await_dispatch(b, "serial B")
-            .await
-            .expect("serial second ok"),
-    );
-
-    assert_eq!(first, 1, "serial path must never overlap (A)");
-    assert_eq!(second, 1, "serial path must never overlap (B)");
-
-    runner.shutdown().await;
 }
 
 // ── Facet 8 — node-integration seam: dedup write-back around a gate-on, ───────

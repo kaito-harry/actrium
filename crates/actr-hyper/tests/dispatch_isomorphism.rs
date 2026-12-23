@@ -91,7 +91,7 @@ use actr_hyper::wasm::WasmHost;
 use actr_hyper::workload::{HostAbiFn, HostOperationResult};
 
 // WASM basis: the compiled Component bytes (built by `build.rs`).
-#[path = "wasm_actr_fixture.rs"]
+#[path = "support/wasm_actr_fixture.rs"]
 mod wasm_actr_fixture;
 
 fn fixture_bytes() -> &'static [u8] {
@@ -525,7 +525,6 @@ async fn prop_default_on_keyless_serial<B: Basis>() {
     );
     d.shutdown().await;
 }
-iso_test!(sa_default_on_keyless_serial, prop_default_on_keyless_serial);
 
 // Stress the keyless serial face: repeat the strategy-A serialization proof 25×
 // per basis. A default-on concurrency leak would be nondeterministic, so a
@@ -622,6 +621,11 @@ async fn p4_wasm_trap_collapses_region_then_rebuilds() {
         assert!(
             res.is_err(),
             "wasm sibling {i} must FAIL when a co-resident dispatch traps (whole-region teardown)"
+        );
+        let msg = format!("{:?}", res.unwrap_err()).to_lowercase();
+        assert!(
+            msg.contains("trap") || msg.contains("unavailable") || msg.contains("instance"),
+            "wasm sibling {i} must fail with a retryable trap-class error, got: {msg}"
         );
     }
 

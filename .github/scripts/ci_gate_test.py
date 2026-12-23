@@ -36,16 +36,16 @@ def _job(workflow: str, name: str, next_name: str) -> str:
 
 def test_gate_aggregates_webrtc_domain() -> None:
     workflow = CI_GATE_WORKFLOW.read_text(encoding="utf-8")
-    # `gate` is the workflow's final job, so slice from its key to EOF.
+    # The duplicate standalone WebRTC test job is removed; default-feature
+    # clippy runs inside `rust` and the RTC tests run inside the `rest` shards.
     gate = workflow[workflow.index("  gate:\n"):]
-    # The RTC domain must stay in the gate's needs list and in the Python
-    # summary dict; dropping either would detach the RTC implementation from the
-    # gating decision without failing any other structure pin.
-    assert "      - webrtc\n" in gate
-    assert 'WEBRTC_RESULT: ${{ needs.webrtc.result }}' in gate
-    assert '"webrtc": os.environ["WEBRTC_RESULT"]' in gate
-    rtc_job = _job(workflow, "webrtc", "csharp")
-    assert "test(/^wire::webrtc::rtc/)" in rtc_job
+    assert "\n  webrtc:\n" not in workflow
+    assert "      - webrtc\n" not in gate
+    assert "WEBRTC_RESULT" not in gate
+    rust_job = _job(workflow, "rust", "test")
+    assert "cargo +1.99.0 clippy -p actr-hyper --all-targets" in rust_job
+    test_job = _job(workflow, "test", "rust_msrv")
+    assert "wire::webrtc::rtc::" in test_job
 
 
 def test_macos_host_checks_are_affected_only_and_gate_failures() -> None:
@@ -105,13 +105,16 @@ def test_rust_gate_avoids_slow_workspace_tests_and_unused_prewarm() -> None:
     assert "- name: Build release" not in rust_job
     assert "cargo build --release --verbose --all-features" not in rust_job
 
-    # The separate job runs the same full workspace inventory in four
-    # disjoint shards, including the original realtime and doctest coverage.
+    # The separate job runs the full workspace inventory across three disjoint
+    # shards: a scoped actr-hyper network shard and two balanced rest shards.
     assert "  test:" in workflow
     test_job = _job(workflow, "test", "rust_msrv")
-    assert "shard: [build-heavy, network, rest-1, rest-2]" in test_job
+    assert "shard: [network, rest-1, rest-2]" in test_job
+    assert 'ACTR_WASM_FAST_COMPILE: "1"' in test_job
+    assert "NETWORK_TEST_TARGETS:" in test_job
     assert "- name: Run tests (nextest, ${{ matrix.shard }} shard)" in test_job
     assert "cargo nextest list --workspace --all-features" in test_job
+    assert "cargo nextest list -p actr-hyper --all-features --lib" in test_job
     assert "assert-ci-test-partitions.py" in test_job
     assert "assert-ci-timer.py" in test_job
     assert "cargo test --doc --workspace" in test_job
@@ -1431,8 +1434,23 @@ def test_redundant_jobs_and_triggers_are_trimmed() -> None:
             assert "cancel-in-progress: true" in text, path.name
 
 
+def test_sccache_uses_bounded_local_caches_with_restore_keys() -> None:
+    workflow = CI_GATE_WORKFLOW.read_text(encoding="utf-8")
+    assert 'SCCACHE_GHA_ENABLED: "true"' not in workflow
+    for name, next_name in [
+        ("rust", "test"),
+        ("test", "rust_msrv"),
+        ("rust_msrv", "typescript"),
+        ("e2e_package_runtime", "audit"),
+    ]:
+        job = _job(workflow, name, next_name)
+        assert 'SCCACHE_GHA_ENABLED: "false"' in job, name
+        assert "restore-keys:" in job, name
+
+
 if __name__ == "__main__":
     test_redundant_jobs_and_triggers_are_trimmed()
+    test_sccache_uses_bounded_local_caches_with_restore_keys()
     test_dependency_audit_covers_all_workspace_lockfiles()
     test_gate_aggregates_webrtc_domain()
     test_macos_host_checks_are_affected_only_and_gate_failures()

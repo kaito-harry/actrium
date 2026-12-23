@@ -21,7 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 const WATCHDOG: Duration = Duration::from_secs(5);
 
 #[cfg(all(feature = "wasm-engine", actr_wasm_fixture_available))]
-#[path = "../tests/wasm_actr_fixture.rs"]
+#[path = "../tests/support/wasm_actr_fixture.rs"]
 mod wasm_actr_fixture;
 
 /// Shared observation + gating state for the test workload handle.

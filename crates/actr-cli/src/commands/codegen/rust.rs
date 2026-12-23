@@ -729,9 +729,40 @@ impl {handler_trait} for {impl_name} {{
         std::env::current_dir().map_err(ActrCliError::Io)
     }
 
+    fn resolve_plugin_path_override(
+        &self,
+        override_value: Option<std::ffi::OsString>,
+    ) -> Result<Option<PathBuf>> {
+        let Some(raw) = override_value else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            info!(
+                "Using prebuilt protoc-gen-actrframework: {}",
+                path.display()
+            );
+            Ok(Some(path))
+        } else {
+            Err(ActrCliError::command_error(format!(
+                "ACTR_RUST_PLUGIN_PATH does not point to an existing file: {}",
+                path.display()
+            )))
+        }
+    }
+
     fn ensure_protoc_plugin(&self) -> Result<PathBuf> {
         const PLUGIN_NAME: &str = "protoc-gen-actrframework";
         let required_version = env!("CARGO_PKG_VERSION");
+
+        if let Some(plugin_path) =
+            self.resolve_plugin_path_override(std::env::var_os("ACTR_RUST_PLUGIN_PATH"))?
+        {
+            return Ok(plugin_path);
+        }
 
         if let Some(plugin_path) = self.try_use_local_workspace_plugin()? {
             return Ok(plugin_path);

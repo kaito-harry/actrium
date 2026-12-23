@@ -44,7 +44,7 @@ struct TypedDoubleResponse {
     value: i32,
 }
 
-#[path = "wasm_actr_fixture.rs"]
+#[path = "support/wasm_actr_fixture.rs"]
 mod wasm_actr_fixture;
 
 // ─── helpers ────────────────────────────────────────────────────────────────

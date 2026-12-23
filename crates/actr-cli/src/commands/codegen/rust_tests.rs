@@ -715,3 +715,35 @@ fn dotted_proto_modules_reject_collisions_after_keyword_escaping() {
         "{error}"
     );
 }
+
+#[test]
+fn resolve_plugin_path_override_handles_none_empty_existing_and_missing() {
+    let generator = RustGenerator;
+    assert_eq!(generator.resolve_plugin_path_override(None).unwrap(), None);
+    assert_eq!(
+        generator
+            .resolve_plugin_path_override(Some(std::ffi::OsString::new()))
+            .unwrap(),
+        None
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let plugin = tmp.path().join("protoc-gen-actrframework");
+    std::fs::write(&plugin, b"stub").unwrap();
+    assert_eq!(
+        generator
+            .resolve_plugin_path_override(Some(plugin.as_os_str().to_os_string()))
+            .unwrap(),
+        Some(plugin)
+    );
+
+    let missing = tmp.path().join("missing-plugin");
+    let err = generator
+        .resolve_plugin_path_override(Some(missing.as_os_str().to_os_string()))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("ACTR_RUST_PLUGIN_PATH does not point to an existing file"),
+        "{err}"
+    );
+}

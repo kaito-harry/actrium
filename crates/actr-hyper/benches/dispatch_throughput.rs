@@ -59,7 +59,7 @@
     feature = "test-utils",
     actr_wasm_fixture_available
 ))]
-#[path = "../tests/wasm_actr_fixture.rs"]
+#[path = "../tests/support/wasm_actr_fixture.rs"]
 mod wasm_actr_fixture;
 
 // Native basis: the SAME guest source, compiled into this bench binary. Off

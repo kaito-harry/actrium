@@ -3860,7 +3860,6 @@ async fn native_package_explicit_reply_releases_dispatch_for_final_chunk() {
     use actr_protocol::DataChunk;
     use futures_util::FutureExt;
     use std::collections::BTreeMap;
-    use std::path::Path;
 
     #[derive(Clone, PartialEq, prost::Message)]
     struct FinishUploadRequest {
@@ -3876,22 +3875,8 @@ async fn native_package_explicit_reply_releases_dispatch_for_final_chunk() {
         file_id: String,
     }
 
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture = crate_dir.join("tests/dynclib_actr_fixture");
-    let target_dir = crate_dir.join("../../target/core-hyper-tests-dynclib-actr-fixture");
     let suffix = std::env::consts::DLL_SUFFIX;
-    let library = format!(
-        "{}dynclib_actr_fixture{suffix}",
-        std::env::consts::DLL_PREFIX,
-    );
-    let status = std::process::Command::new(env!("CARGO"))
-        .args(["build", "--locked", "--target-dir"])
-        .arg(&target_dir)
-        .current_dir(fixture)
-        .status()
-        .expect("start fixture build");
-    assert!(status.success(), "native fixture must build");
-    let library = target_dir.join("debug").join(library);
+    let library = crate::test_support::dynclib_fixture_path();
     let binary = std::fs::read(library).expect("read native fixture");
     let dir = tempfile::tempdir().unwrap();
     let signing_key =
