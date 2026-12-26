@@ -1,6 +1,6 @@
 [package]
 name = "actr-cli"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 rust-version.workspace = true
 license = "Apache-2.0"
@@ -54,10 +54,10 @@ required-features = ["developer-tools"]
 
 [dependencies]
 # Actr main crate with config feature (includes protocol, config, version)
-actr = { path = "../actr", version = "0.15.0", features = ["config"], optional = true }
+actr = { path = "../actr", version = "0.16.0", features = ["config"], optional = true }
 
 # Hyper layer - binary hash computation and manifest embed for dev tooling
-actr-hyper = { path = "../actr-hyper", version = "0.15.0", optional = true }
+actr-hyper = { path = "../actr-hyper", version = "0.16.0", optional = true }
 
 # Actrium v1 session service (packaged Service host accepts Attach)
 actrium-runtime = { workspace = true, optional = true }
@@ -66,25 +66,25 @@ actrium-runtime = { workspace = true, optional = true }
 actr-pack = { workspace = true, features = ["profile-validation"], optional = true }
 
 # Platform provider for native execution
-actr-platform-native = { path = "../actr-platform-native", version = "0.15.0", optional = true }
+actr-platform-native = { path = "../actr-platform-native", version = "0.16.0", optional = true }
 
 # Key generation for actr dev keygen
 rand = { workspace = true, optional = true }
 
 # DLQ storage (for actr dlq subcommand)
-actr-runtime-mailbox = { path = "../actr-runtime-mailbox", version = "0.15.0", optional = true }
+actr-runtime-mailbox = { path = "../actr-runtime-mailbox", version = "0.16.0", optional = true }
 
 
 # Direct access to config/protocol for CLI-specific types
 # (These have different APIs than actr umbrella re-exports)
-actr-config = { path = "../actr-config", version = "0.15.0", optional = true }
-actr-protocol = { path = "../actr-protocol", version = "0.15.0", optional = true }
+actr-config = { path = "../actr-config", version = "0.16.0", optional = true }
+actr-protocol = { path = "../actr-protocol", version = "0.16.0", optional = true }
 
 # Version / fingerprint utilities
-actr-service-compat = { path = "../actr-service-compat", version = "0.15.0", optional = true }
+actr-service-compat = { path = "../actr-service-compat", version = "0.16.0", optional = true }
 
 # Protoc code generator - CLI specific tool
-actr-framework-protoc-codegen = { path = "../../tools/actr/protoc-gen/rust", version = "0.15.0", optional = true }
+actr-framework-protoc-codegen = { path = "../../tools/actr/protoc-gen/rust", version = "0.16.0", optional = true }
 
 # Command line interface
 clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context"], optional = true }

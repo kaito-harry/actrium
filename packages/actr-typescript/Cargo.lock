@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "actr-config"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-protocol",
  "chrono",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "actr-framework"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "actr-hyper"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-config",
  "actr-framework",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "actr-pack"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-config",
  "actr-protocol",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "actr-platform-traits"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "actr-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "actr-relay-security"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "actr-runtime"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-framework",
  "actr-protocol",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "actr-runtime-mailbox"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "actr-service-compat"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "actr-ts"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-config",
  "actr-framework",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "actrium-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actr-config",
  "actr-pack",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "actrium-runtime"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "actrium-core",
  "async-trait",
@@ -2006,7 +2006,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "loran-relay-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bytes",
  "serde",
