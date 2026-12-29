@@ -742,6 +742,17 @@ impl ServiceManager {
             realm_signing_keys: asp.realm_signing_keys.clone(),
             public_https: asp.public_https.clone(),
             workload_config_key_file: asp.workload_config_key_file.clone(),
+            package_delivery: asp
+                .package_delivery
+                .as_ref()
+                .map(|delivery| {
+                    loran_asp::server::PackageDeliveryClient::new(
+                        &delivery.console_origin,
+                        &delivery.token_file,
+                        &delivery.bucket,
+                    )
+                })
+                .transpose()?,
             http_terminals: asp.http_terminals.clone(),
             realm_domain: realm_domain.clone(),
         };

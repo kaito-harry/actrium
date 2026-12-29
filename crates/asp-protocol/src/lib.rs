@@ -3,6 +3,7 @@
 pub mod accelerator;
 pub mod artifact;
 pub mod authorization;
+pub mod boot_evidence;
 pub mod local;
 pub mod prepositioned;
 

@@ -1,8 +1,10 @@
 pub mod accelerator;
+mod approved_package;
 pub(crate) mod authority;
+pub mod boot_evidence;
 mod direct_deployment;
 mod fresh_vm;
-pub use direct_deployment::DirectDeploymentMetadata;
+pub use direct_deployment::{DirectDeploymentMetadata, FreshBootObservation};
 pub mod discovery;
 mod local_release;
 pub(crate) mod prepositioned;
@@ -337,6 +339,7 @@ impl Store {
         accelerator::ensure_schema(&connection)?;
         prepositioned::schema(&connection)?;
         direct_deployment::ensure_schema(&connection)?;
+        boot_evidence::ensure_schema(&connection)?;
         fresh_vm::ensure_schema(&connection)?;
         for suffix in ["-wal", "-shm"] {
             let mut sidecar = path.as_os_str().to_os_string();

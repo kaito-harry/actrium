@@ -1,4 +1,6 @@
 //! ASP enrollment, deployment and reconciliation shared by VM compositions.
+mod package_delivery;
+pub use package_delivery::{PackageSource, record_package_source, request_package_delivery};
 mod prepositioned;
 pub mod vm_control;
 mod vm_packages;
@@ -555,6 +557,7 @@ fn parse_certificate(bytes: &[u8]) -> Result<x509_parser::certificate::X509Certi
 
 struct AgentSession {
     pool_id: Uuid,
+    spki: [u8; 32],
     expires_at: time::OffsetDateTime,
     client: Client,
 }
@@ -595,6 +598,7 @@ impl AgentSession {
         let identity = format!("{}\n{}", enrollment.certificate.trim_end(), private_key);
         Ok(Self {
             pool_id: enrollment.pool_id,
+            spki: Sha256::digest(certificate.public_key().raw).into(),
             expires_at: certificate.validity().not_after.to_datetime(),
             client: asp_client(
                 &config.ca_certificate,
@@ -1110,9 +1114,15 @@ async fn run(config: Config) -> Result<()> {
             );
             if matches!(task.action, Action::Start | Action::Restart) {
                 let matches = fresh_asp_deployment_v1 == direct_deployment.is_some()
-                    && direct_deployment
-                        .as_ref()
-                        .is_none_or(|approval| approval.matches_task(&task));
+                    && direct_deployment.as_ref().is_none_or(|approval| {
+                        approval.matches_task(&task)
+                            && approval.boot.agent_spki_sha256 == session.spki
+                            && ready_boot.is_some_and(|boot| {
+                                boot.service_id == approval.boot.service_id
+                                    && boot.host_identity_sha256
+                                        == approval.boot.host_identity_sha256
+                            })
+                    });
                 if !matches {
                     let result = Report {
                         operation_id: task.operation_id,
@@ -1147,7 +1157,7 @@ async fn run(config: Config) -> Result<()> {
                     continue;
                 }
             }
-            let work = execute(&config, &task);
+            let work = package_delivery::execute(&config, &session, &task, direct_deployment);
             tokio::pin!(work);
             let result = loop {
                 tokio::select! {
@@ -1690,7 +1700,7 @@ async fn execute(config: &Config, task: &Task) -> Result<Report> {
         Ok(actr_id) => (
             Phase::Succeeded,
             actr_id,
-            format!("{:?} completed", task.action),
+            package_delivery::success_detail(task.action),
         ),
         Err(error) => (Phase::Failed, None, format!("{error:#}")),
     };

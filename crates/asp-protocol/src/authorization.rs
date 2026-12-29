@@ -118,7 +118,7 @@ pub struct DirectDeploymentApproval {
 }
 
 /// A nonce-bound lookup made over the registered Agent's mTLS channel.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectDeploymentQuery {
     pub service_id: Uuid,
@@ -132,6 +132,109 @@ pub struct DirectDeploymentQuery {
 pub struct DirectDeploymentResponse {
     pub approval: DirectDeploymentApproval,
     pub query: DirectDeploymentQuery,
+}
+
+/// A single object grant returned over Agent mTLS after a local cache miss.
+/// Keep this out of Task, Deployment, journals and diagnostics. The URL
+/// authorizes an object read until expiry, never a workload launch.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageDelivery {
+    pub query: DirectDeploymentQuery,
+    pub approval: DirectDeploymentApproval,
+    pub url: String,
+    pub expires_at_ms: u64,
+}
+
+impl PackageDelivery {
+    pub const MAX_TTL_MS: u64 = 600_000;
+    pub const MAX_URL_BYTES: usize = 8_192;
+
+    /// Check the response against the approval from the original poll. The
+    /// platform additionally verifies its own OSS origin and object path.
+    pub fn matches_request(
+        &self,
+        expected: &DirectDeploymentQuery,
+        approval: &DirectDeploymentApproval,
+        now_ms: u64,
+    ) -> bool {
+        self.query == *expected
+            && expected.check().is_ok()
+            && self.approval == *approval
+            && self.approval.boot.service_id == expected.service_id
+            && self.approval.digest().is_ok()
+            && self.expires_at_ms > now_ms
+            && self.expires_at_ms - now_ms <= Self::MAX_TTL_MS
+            && self.url.len() <= Self::MAX_URL_BYTES
+            && self.url.starts_with("https://")
+    }
+}
+
+/// Check the wire spelling before URL parsing can normalize the origin or path.
+/// Only OSS V4 query fields are allowed. An unsigned extra query could select a
+/// different object version, response range or transform.
+pub fn oss_signed_expiry(raw: &str, bucket: &str, digest: &str, now: u64) -> Option<u64> {
+    crate::artifact::validate_digest(digest).ok()?;
+    if !(3..=63).contains(&bucket.len())
+        || bucket.starts_with('-')
+        || bucket.ends_with('-')
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    let prefix = format!(
+        "https://{bucket}.oss-cn-beijing-internal.aliyuncs.com/packages/sha256/{digest}.actr?"
+    );
+    if raw.len() > PackageDelivery::MAX_URL_BYTES
+        || !raw.starts_with(&prefix)
+        || !raw.bytes().all(|b| b.is_ascii_graphic())
+        || raw.matches('?').count() != 1
+        || raw.contains(['#', '\\'])
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if url.as_str() != raw {
+        return None;
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    for (k, v) in url.query_pairs() {
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_graphic()) || fields.insert(k, v).is_some()
+        {
+            return None;
+        }
+    }
+    let date = fields.remove("x-oss-date")?;
+    let format =
+        time::format_description::parse_borrowed::<2>("[year][month][day]T[hour][minute][second]Z")
+            .ok()?;
+    let issued = time::PrimitiveDateTime::parse(&date, &format)
+        .ok()?
+        .assume_utc()
+        .unix_timestamp();
+    let issued = u64::try_from(issued).ok()?;
+    let ttl = fields.remove("x-oss-expires")?.parse::<u64>().ok()?;
+    let credential = fields.remove("x-oss-credential")?;
+    let (id, scope) = credential.split_once('/')?;
+    let signature = fields.remove("x-oss-signature")?;
+    fields.remove("x-oss-security-token");
+    if fields.remove("x-oss-signature-version")? != "OSS4-HMAC-SHA256"
+        || fields
+            .remove("x-oss-additional-headers")
+            .is_some_and(|h| h != "host")
+        || !fields.is_empty()
+        || id.is_empty()
+        || scope != format!("{}/cn-beijing/oss/aliyun_v4_request", date.get(..8)?)
+        || crate::artifact::validate_digest(&signature).is_err()
+        || !(1..=PackageDelivery::MAX_TTL_MS / 1000).contains(&ttl)
+        || issued.abs_diff(now / 1000) > 30
+    {
+        return None;
+    }
+    let expires = (issued + ttl) * 1000;
+    (expires > now && expires - now <= PackageDelivery::MAX_TTL_MS).then_some(expires)
 }
 
 impl DirectDeploymentQuery {
@@ -466,9 +569,63 @@ mod tests {
         assert!(approval.matches_assignment(&assignment));
         assignment.open_join = true;
         assert!(approval.matches_assignment(&assignment));
+        let query = DirectDeploymentQuery {
+            service_id: service,
+            operation_id: Uuid::from_u128(4),
+            revision: 1,
+            nonce: [62; 32],
+        };
+        let mut grant = PackageDelivery {
+            query: query.clone(),
+            approval: approval.clone(),
+            url: "https://storage.example/object?test=1".into(),
+            expires_at_ms: 600_001,
+        };
+        assert!(grant.matches_request(&query, &approval, 1));
+        assert!(!grant.matches_request(&query, &approval, 0));
+        assert!(!grant.matches_request(&query, &approval, 600_001));
+        grant.query.nonce = [42; 32];
+        assert!(!grant.matches_request(&query, &approval, 1));
+        grant.query = query.clone();
+        grant.approval.release.size += 1;
+        assert!(!grant.matches_request(&query, &approval, 1));
         assignment.open_join = false;
         assignment.generate_peer_acl = false;
         assert!(!approval.matches_assignment(&assignment));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod package_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn delivery_requires_exact_private_object_and_bounded_oss_scope() {
+        let digest = "1".repeat(64);
+        let prefix = format!(
+            "https://store.oss-cn-beijing-internal.aliyuncs.com/packages/sha256/{digest}.actr"
+        );
+        let url = format!(
+            "{prefix}?x-oss-date=20260101T000000Z&x-oss-credential=test%2F20260101%2Fcn-beijing%2Foss%2Faliyun_v4_request&x-oss-signature-version=OSS4-HMAC-SHA256&x-oss-expires=600&x-oss-signature={digest}"
+        );
+        let now = 1_767_225_600_000;
+        let expiry = |url: &str| oss_signed_expiry(url, "store", &digest, now);
+        assert_eq!(expiry(&url), Some(now + 600_000));
+        for invalid in [
+            url.replace("https://", "http://"),
+            url.replace("store.", "other."),
+            url.replace("-internal", ""),
+            url.replace("/packages/", "/other/../packages/"),
+            url.replace("cn-beijing%2Foss", "cn-hangzhou%2Foss"),
+            url.replace("=600", "=601"),
+            format!("{url}&x-oss-expires=600"),
+            format!("{url}&versionId=1"),
+            format!("{url}#fragment"),
+        ] {
+            assert!(expiry(&invalid).is_none());
+        }
+        assert!(oss_signed_expiry(&url, "store", &digest, now + 600_000).is_none());
+        assert!(oss_signed_expiry(&url, "store", &"2".repeat(64), now).is_none());
     }
 }

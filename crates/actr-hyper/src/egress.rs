@@ -511,7 +511,11 @@ impl EgressBroker {
         .await
     }
 
-    #[cfg(feature = "oci-engine")]
+    #[cfg(all(
+        feature = "oci-engine",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) async fn https_exchange(
         &self,
         invocation: &InvocationContext,

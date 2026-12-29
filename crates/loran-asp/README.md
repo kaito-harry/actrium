@@ -248,6 +248,13 @@ The privileged controller reads the current Service and appraised boot via
 `POST /v1/agent/{id}/boot-binding` over mTLS. The response binds the nonce,
 OS root, boot identity, Agent public key, pool and Service. It contains no
 disk identifiers or mount permission. A lookup never changes an approval.
+The authenticated Admin route
+`GET /admin/api/asp-management/pools/{id}/boot-observation` returns the
+last validated query's pool, Agent SPKI, boot and root filesystem digests,
+optional local Service ID and ASP observation time in Unix seconds. It
+excludes the nonce. The `approved` flag compares those claims with the
+current independent binding. An unapproved observation cannot make a pool
+ready or authorize a download.
 
 Supply an independently appraised `FreshBootBinding` in the `boot` field of
 `DirectDeploymentApproval`. The `actrium/asp-direct-deployment/2` digest
@@ -260,6 +267,65 @@ The separate `register_fresh_test_pool` and `rebind_fresh_test_pool`
 operations remain available to stage an appraised host before deployment,
 for example to collect the service inventory. Never use an Agent-reported
 boot identifier alone as evidence of a trusted boot.
+
+### Private object delivery on a Fresh VM
+
+To allow a Broker-verified cache miss to request a short-lived download,
+configure the ASP and provision the same dedicated delivery token on its
+Console authority. Register the permitted pool on Console. The HTTPS
+origin must use the canonical domain spelling without a trailing slash.
+
+```toml
+[services.asp.package_delivery]
+console_origin = "https://console.example.org"
+token_file = "/etc/loran/console-delivery.token"
+bucket = "example-packages"
+```
+
+Use a private token file containing 32–256 printable ASCII characters, with
+mode 0600 or 0640 and a trusted reader group. No object-store key belongs
+on the Agent. Leaving out this section disables remote grants. A valid
+local spool hit requires no Console request.
+
+Publishing a package does not start a deployment. Select its exact SHA-256,
+size and signed metadata, prepare the Service and approve the current boot
+and deployment as usual. Keep the stable package reference in the signed
+Profile. When a claimed Start or Restart needs the archive, the Agent calls
+`POST /v1/agent/{id}/package-delivery` with its existing mTLS identity and a
+fresh `DirectDeploymentQuery`. ASP checks the Agent, boot, operation and
+approval before and after calling Console's `POST /api/asp/package-delivery`.
+The response covers a single Beijing internal OSS object at
+`/packages/sha256/<digest>.actr` with a validity of at most ten minutes.
+The grant permits download initiation. The existing stream and launch
+deadlines apply to the transfer and runtime.
+
+The URL stays in memory during the operation. The signed package, stable
+Profile, task journal and operation diagnostics contain no transient URL.
+
+For an isolated Fresh ASP deployment, run `asp-delivery --store <asp-db>`
+on the authority host as its trusted administrator. Keep this database and
+all review files private. The commands are deliberately separate.
+
+1. `observe <pool>` reports the mTLS observation. Verify the enrolled
+   public key, pool, expected OS root and boot identity independently.
+2. `bind <boot.json> <materials.json>` accepts the reviewed FreshBootBinding
+   and BootMaterials with a new random challenge. The registered provisioner
+   fetches only its own placement over mTLS and submits public evidence.
+3. `evidence <boot.json>` returns that report for external verification.
+   Check the quote and GPU signatures, replay the boot log and compare the
+   measured inventory with the approved release before proceeding.
+4. `prepare <boot.json> <release.json> <metadata-dir>` reserves the selected
+   package. Pin the Publisher public key and complete archive hash and size
+   independently. Supply manifest.toml, manifest.sig and any required
+   manifest.lock.toml. Create the managed application using the returned
+   service ID and its stable measured RPC selection.
+5. `approve <approval.json> <metadata-dir>` verifies the assignment and the
+   observed launcher and inventory against the reviewed approval. Only then
+   can the Agent request an object for its claimed operation.
+After a successful Broker acknowledgement, the Agent reports the acquisition
+source (`spool` or `oss-cn-beijing-internal`), byte count and digest alongside
+the ordinary completion message. Archive validation, runtime admission and
+the GPU lease remain mandatory.
 
 ## Install the VM Agent
 

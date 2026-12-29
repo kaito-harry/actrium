@@ -24,12 +24,40 @@ pub struct AspServiceConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub public_https: BTreeMap<String, BTreeMap<String, String>>,
     pub workload_config_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_delivery: Option<PackageDeliveryConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub http_terminals: actr_protocol::managed_egress::ManagedHttpGrants,
 }
 
+/// Optional Console authority for a Fresh ASP cache miss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageDeliveryConfig {
+    pub console_origin: String,
+    pub token_file: PathBuf,
+    pub bucket: String,
+}
+
 impl AspServiceConfig {
     pub(super) fn validate(&self, errors: &mut Vec<String>) {
+        if let Some(delivery) = &self.package_delivery
+            && (!delivery.token_file.is_absolute()
+                || !Url::parse(&delivery.console_origin).is_ok_and(|u| {
+                    u.scheme() == "https"
+                        && u.domain().is_some()
+                        && u.origin().ascii_serialization() == delivery.console_origin
+                })
+                || !(3..=63).contains(&delivery.bucket.len())
+                || delivery.bucket.starts_with('-')
+                || delivery.bucket.ends_with('-')
+                || !delivery
+                    .bucket
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        {
+            errors.push("services.asp.package_delivery needs an HTTPS origin, an absolute token_file and an OSS bucket".into());
+        }
         for (name, value) in [
             ("public_url", &self.public_url),
             ("loran_url", &self.loran_url),

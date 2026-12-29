@@ -1,4 +1,7 @@
+mod boot_evidence;
+mod package_delivery;
 mod prepositioned;
+pub use package_delivery::PackageDeliveryClient;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -54,6 +57,7 @@ pub struct Config {
     pub realm_signing_keys: PathBuf,
     pub public_https: BTreeMap<String, BTreeMap<String, String>>,
     pub workload_config_key_file: Option<PathBuf>,
+    pub package_delivery: Option<PackageDeliveryClient>,
     pub http_terminals: actr_protocol::managed_egress::ManagedHttpGrants,
     pub realm_domain: String,
 }
@@ -129,6 +133,7 @@ impl std::fmt::Debug for Server {
 
 struct App {
     store: Store,
+    package_delivery: Option<PackageDeliveryClient>,
     catalog: Catalog,
     publishers: ConsolePublishers,
     loran: Loran,
@@ -230,6 +235,7 @@ impl Server {
         let (dispatch_identity_pem, dispatch_cert_fingerprint) =
             crate::tls::new_internal_client_identity(&config.agent_ca, &config.agent_ca_key)?;
         let state = Arc::new(App {
+            package_delivery: config.package_delivery,
             store: Store::open(&config.database)?.with_workload_config(
                 config.workload_config_key_file.as_deref(),
                 config.http_terminals,
@@ -345,6 +351,7 @@ fn management_routes() -> Router<Shared> {
             post(invite_pool_recovery),
         )
         .route("/pools/{id}/enable", post(enable))
+        .route("/pools/{id}/boot-observation", get(boot_observation))
         .route(
             "/pools/{id}/authorizations",
             axum::routing::put(publish_pool_authorization).layer(
@@ -377,6 +384,7 @@ fn router(state: Shared) -> Router {
             post(accept_dispatch),
         )
         .merge(prepositioned::routes())
+        .merge(boot_evidence::routes())
         .route(
             "/v1/authority/check",
             post(check_authority).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -393,6 +401,10 @@ fn router(state: Shared) -> Router {
         .route(
             "/v1/agent/{id}/direct-deployment",
             post(direct_deployment_for_agent).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/v1/agent/{id}/package-delivery",
+            post(package_delivery::grant).layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
             "/v1/agent/{id}/accelerator/{op}",
@@ -1499,6 +1511,15 @@ async fn pool_authorization(
         Json(delivery),
     )
         .into_response())
+}
+
+async fn boot_observation(
+    State(state): State<Shared>,
+    RoutePath(pool): RoutePath<Uuid>,
+) -> Api<Json<Option<crate::store::FreshBootObservation>>> {
+    Ok(Json(
+        store_blocking(move || state.store.fresh_boot_observation(pool)).await?,
+    ))
 }
 
 async fn direct_deployment_for_agent(
