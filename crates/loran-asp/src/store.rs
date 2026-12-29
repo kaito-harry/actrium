@@ -542,7 +542,9 @@ impl Store {
     pub fn pools(&self) -> Result<Vec<Pool>> {
         self.tx(|tx| {
             let mut query = tx.prepare(
-                "SELECT id,name,enabled,capacity,last_seen,fresh_asp FROM pools ORDER BY name,id",
+                "SELECT id,name,enabled,capacity,last_seen,fresh_asp,
+                    EXISTS(SELECT 1 FROM fresh_test_boots WHERE pool_id=pools.id AND binding='{}')
+                 FROM pools ORDER BY name,id",
             )?;
             let rows = query.query_map([], |row| {
                 Ok((
@@ -552,18 +554,23 @@ impl Store {
                     row.get::<_, String>(3)?,
                     row.get::<_, u64>(4)?,
                     row.get::<_, bool>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })?;
             rows.map(|row| {
-                let (id, name, enabled, capacity, last_seen, fresh_asp) = row?;
+                let (id, name, enabled, capacity, last_seen, fresh_asp, legacy) = row?;
+                // A reserved legacy pool has no usable binding. Keep it visible
+                // without ever offering it for scheduling or parsing old grants.
                 let id = id.parse()?;
-                let ready_for_tasks =
-                    enabled && recent(last_seen) && (!fresh_asp || fresh_vm::ready(tx, id, None)?);
+                let ready_for_tasks = !legacy
+                    && enabled
+                    && recent(last_seen)
+                    && (!fresh_asp || fresh_vm::ready(tx, id, None)?);
                 Ok(Pool {
                     id,
                     ready_for_tasks,
                     fresh_asp,
-                    assigned_service_id: if fresh_asp {
+                    assigned_service_id: if fresh_asp && !legacy {
                         fresh_vm::occupant(tx, id, None)?
                     } else {
                         None

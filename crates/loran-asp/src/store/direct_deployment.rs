@@ -1019,6 +1019,26 @@ mod tests {
     }
 
     #[test]
+    fn reserved_legacy_pool_stays_visible_but_unavailable() -> Result<()> {
+        let (_dir, store, approval) = fixture()?;
+        let id = approval.boot.pool_id;
+        store.tx(|tx| {
+            tx.execute("UPDATE pools SET fresh_asp=1", [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO fresh_test_boots VALUES(?1,?2,'{}')",
+                params![id.to_string(), [1u8; 32].as_slice()],
+            )?;
+            assert!(fresh_test_pool(tx, id).is_err());
+            Ok(())
+        })?;
+        let pool = store.pools()?.remove(0);
+        assert_eq!(pool.id, id);
+        assert!(pool.fresh_asp && pool.online && !pool.ready_for_tasks);
+        assert_eq!(pool.assigned_service_id, None);
+        Ok(())
+    }
+
+    #[test]
     fn fresh_placement_requires_the_current_pool_profile_and_budget() -> Result<()> {
         let (_dir, store, approval) = fixture()?;
         let pool = approval.boot.pool_id;
