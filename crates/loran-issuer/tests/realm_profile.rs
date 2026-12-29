@@ -1473,6 +1473,23 @@ mod management {
                 .verify(&keys)
                 .unwrap();
             assert_eq!(accepted.verifier.is_some(), keep_verifier);
+            let retired = profiles
+                .draft(
+                    realm,
+                    accepted.sequence + 1,
+                    &accepted.app.display_name,
+                    Some(&accepted.app.application_template_id),
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(retired["app"]["status"], "retired");
+            assert!(retired.get("packages").is_none());
+            assert_eq!(
+                retired.get("verifier").cloned(),
+                accepted.verifier.as_ref().map(|v| json!(v))
+            );
             if let Some(verifier) = accepted.verifier {
                 assert_eq!(verifier.policy_bytes().unwrap(), rules.digest());
             }

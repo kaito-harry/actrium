@@ -751,26 +751,31 @@ impl AppProfiles {
         if let Some(id) = application_template_id {
             document["app"]["application_template_id"] = json!(id);
         }
-        if !retire {
-            let accepted = AppProfileRecord::get(realm)
-                .await?
-                .map(|record| serde_json::from_str::<AppProfile>(&record.document))
-                .transpose()
-                .map_err(|error| ProfileError::Invalid(error.to_string()))?
-                .and_then(|profile| profile.verifier);
-            if let Some(verifier) = self.verifier_config(realm).await? {
-                if accepted
-                    .as_ref()
-                    .is_some_and(|old| old.public_key != verifier.public_key)
-                {
-                    return Err(ProfileError::Invalid(
-                        "Realm Verifier Signer key differs from the accepted Profile".into(),
-                    ));
-                }
-                document["verifier"] = json!(verifier);
-            } else if let Some(accepted) = accepted {
-                document["verifier"] = json!(accepted);
+        let accepted = AppProfileRecord::get(realm)
+            .await?
+            .map(|record| serde_json::from_str::<AppProfile>(&record.document))
+            .transpose()
+            .map_err(|error| ProfileError::Invalid(error.to_string()))?
+            .and_then(|profile| profile.verifier);
+        // Retirement must preserve the accepted verifier without provisioning
+        // a new key or adopting a later policy for an inactive application.
+        let configured = if retire {
+            None
+        } else {
+            self.verifier_config(realm).await?
+        };
+        if let Some(verifier) = configured {
+            if accepted
+                .as_ref()
+                .is_some_and(|old| old.public_key != verifier.public_key)
+            {
+                return Err(ProfileError::Invalid(
+                    "Realm Verifier Signer key differs from the accepted Profile".into(),
+                ));
             }
+            document["verifier"] = json!(verifier);
+        } else if let Some(accepted) = accepted {
+            document["verifier"] = json!(accepted);
         }
         if let Some(selection) = selection {
             document["primary_package"] = json!(selection.primary_package);
