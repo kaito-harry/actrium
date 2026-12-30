@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "actr-config"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-protocol",
  "chrono",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "actr-framework"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "actr-hyper"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-config",
  "actr-framework",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "actr-pack"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-config",
  "actr-protocol",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "actr-platform-native"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-hyper",
  "actr-platform-traits",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "actr-platform-traits"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "actr-protocol"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "actr-relay-security"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "actr-runtime"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-framework",
  "actr-protocol",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "actr-runtime-mailbox"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "actr-service-compat"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "actrium-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actr-config",
  "actr-pack",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "actrium-runtime"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "actrium-core",
  "async-trait",
@@ -2163,7 +2163,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loran-relay-protocol"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "bytes",
  "serde",
@@ -2462,7 +2462,7 @@ dependencies = [
  "bytes",
  "http",
  "opentelemetry",
- "reqwest 0.13.5",
+ "reqwest 0.13.6",
 ]
 
 [[package]]
@@ -2477,7 +2477,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
- "reqwest 0.13.5",
+ "reqwest 0.13.6",
  "thiserror 2.0.27",
  "tokio",
  "tonic",
@@ -3219,7 +3219,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
- "tower-http",
+ "tower-http 0.6.11",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -3230,9 +3230,9 @@ dependencies = [
 
 [[package]]
 name = "reqwest"
-version = "0.13.5"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+checksum = "0e0653e9e1f72c9407e6ce9b60f1b71b1a8a1d73ad6ba82a8060205ac785ebe6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3251,7 +3251,7 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tower",
- "tower-http",
+ "tower-http 0.7.1",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -4490,6 +4490,25 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "pin-project-lite",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
+dependencies = [
+ "bitflags",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "percent-encoding",
  "pin-project-lite",
  "tower",
  "tower-layer",
